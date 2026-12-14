@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatPane } from "./ChatPane";
 import type { Message, ThreadView } from "./types";
@@ -113,6 +113,65 @@ describe("ChatPane bookmark buttons", () => {
     expect(screen.getAllByRole("button", { name: "Bookmark this message" })).toHaveLength(1);
     const streamingArticle = screen.getByText("still writing").closest("article");
     expect(streamingArticle?.querySelector("button")).toBeNull();
+  });
+});
+
+describe("ChatPane path bar", () => {
+  const deep = {
+    ...view,
+    thread: { id: "s3", parent_thread_id: "s2" },
+    messages: [msg("m0")],
+    ancestry: [
+      { id: "c", title: "Trip planning" },
+      { id: "s1", title: "Flights" },
+      { id: "s2", title: "Layovers" },
+      { id: "s3", title: "Lisbon airport" },
+    ],
+  } as unknown as ThreadView;
+
+  function paneWith(onSelectThread: (id: string) => void, sending: boolean) {
+    return (
+      <ChatPane
+        view={deep}
+        goal={null}
+        streaming={null}
+        sending={sending}
+        error={null}
+        draft={[] as never}
+        prefillKey={0}
+        onDraft={noop}
+        onSend={noop}
+        onFork={noop}
+        onForkSelection={noop}
+        onSelectThread={onSelectThread}
+        onSaveGoal={async () => {}}
+        controls={null}
+        mic={null}
+        dictationPhase={"idle" as never}
+        formulaMic={null}
+        onFormulaMic={noop}
+        onComposerError={noop}
+        onContinue={noop}
+      />
+    );
+  }
+
+  it("ChatPane crumb click opens that thread", () => {
+    const picked: string[] = [];
+    render(paneWith((id) => picked.push(id), false));
+    const nav = screen.getByRole("navigation", { name: "Thread ancestry" });
+    expect(nav.textContent).toContain("Trip planning");
+    fireEvent.click(within(nav).getByRole("button", { name: "Flights" }));
+    fireEvent.click(within(nav).getByText("Lisbon airport"));
+    expect(picked).toEqual(["s1"]);
+  });
+
+  it("ChatPane crumbs do nothing while Claude is replying", () => {
+    const picked: string[] = [];
+    render(paneWith((id) => picked.push(id), true));
+    const nav = screen.getByRole("navigation", { name: "Thread ancestry" });
+    for (const button of within(nav).getAllByRole("button")) fireEvent.click(button);
+    expect(picked).toEqual([]);
   });
 });
 

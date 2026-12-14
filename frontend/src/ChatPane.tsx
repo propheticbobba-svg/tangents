@@ -141,7 +141,7 @@ export function ChatPane({
     <section className="flex h-full min-h-0 min-w-0 shrink-0 flex-col overflow-hidden md:h-auto md:flex-1 md:shrink">
       <PinnedGoal goal={goal} onSave={onSaveGoal} />
       <div className="border-b border-line px-4 py-2.5">
-        <div className="mx-auto flex max-w-3xl items-center gap-3">
+        <div className="mx-auto flex min-w-0 max-w-3xl items-center gap-3">
           {view && (
             <Breadcrumb
               ancestry={view.ancestry}
