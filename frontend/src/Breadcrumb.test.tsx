@@ -121,6 +121,74 @@ describe("Breadcrumb", () => {
     expect(screen.getByText("Lisbon airport").className).toContain("truncate");
   });
 
+  describe("long paths", () => {
+    const deep = [
+      { id: "c", title: "Trip planning" },
+      { id: "s1", title: "Flights" },
+      { id: "s2", title: "Layovers" },
+      { id: "s3", title: "Lisbon airport" },
+      { id: "s4", title: "Lounges" },
+      { id: "s5", title: "Snacks" },
+    ];
+    const deepBar = (props: Partial<Parameters<typeof Breadcrumb>[0]> = {}) => bar({ ancestry: deep, currentId: "s5", ...props });
+    const hiddenBtn = () => screen.getByRole("button", { name: "Show hidden levels" });
+
+    it("A1: six levels deep shows main chat, the fold button, parent and current only", () => {
+      deepBar();
+      const items = screen.getAllByRole("listitem").map((li) =>
+        li.querySelector("button[aria-label='Show hidden levels']") ? "…" : li.textContent?.replace("›", ""),
+      );
+      expect(items).toEqual(["Trip planning", "…", "Lounges", "Snacks"]);
+      expect(hiddenBtn().getAttribute("aria-expanded")).toBe("false");
+    });
+
+    it("A2: pressing the fold button lists hidden levels in order; clicking one opens it and closes the list", () => {
+      const onSelect = deepBar();
+      fireEvent.click(hiddenBtn());
+      expect(hiddenBtn().getAttribute("aria-expanded")).toBe("true");
+      const items = within(screen.getByRole("menu")).getAllByRole("menuitem");
+      expect(items.map((i) => i.textContent)).toEqual(["Flights", "Layovers", "Lisbon airport"]);
+      fireEvent.click(items[1]!);
+      expect(onSelect).toHaveBeenCalledWith("s2");
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+
+    it("A3: Esc or clicking outside closes the list without changing the open chat", () => {
+      const onSelect = deepBar();
+      fireEvent.click(hiddenBtn());
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("menu")).toBeNull();
+      fireEvent.click(hiddenBtn());
+      expect(screen.getByRole("menu")).toBeTruthy();
+      fireEvent.mouseDown(document.body);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(onSelect).not.toHaveBeenCalled();
+    });
+
+    it("A4: four levels or fewer show every level and no fold button", () => {
+      bar();
+      expect(screen.queryByRole("button", { name: "Show hidden levels" })).toBeNull();
+      expect(screen.getAllByRole("listitem")).toHaveLength(4);
+    });
+
+    it("A5: the fold button can't be opened while Claude is replying", () => {
+      deepBar({ disabled: true });
+      expect((hiddenBtn() as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(hiddenBtn());
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+
+    it("opening another chat closes the list", () => {
+      const onSelect = vi.fn();
+      const { rerender } = render(
+        <Breadcrumb ancestry={deep} currentId="s5" onSelect={onSelect} disabled={false} />,
+      );
+      fireEvent.click(hiddenBtn());
+      rerender(<Breadcrumb ancestry={deep} currentId="s4" onSelect={onSelect} disabled={false} />);
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+  });
+
   it("untitled thread shows the same fallback name as the chats list", () => {
     bar({ ancestry: [{ id: "c", title: "  " }], currentId: "c" });
     expect(screen.getByText("Untitled").getAttribute("aria-current")).toBe("page");
