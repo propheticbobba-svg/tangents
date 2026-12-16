@@ -4,6 +4,7 @@ import Paragraph from "@tiptap/extension-paragraph";
 import Text from "@tiptap/extension-text";
 import { Placeholder, UndoRedo } from "@tiptap/extensions";
 import { Fragment, Slice } from "@tiptap/pm/model";
+import { EditorState } from "@tiptap/pm/state";
 import { EditorContent, Extension, useEditor } from "@tiptap/react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { docToDraft, draftToDoc, isDraftEmpty, textNodes, type Draft } from "./draft";
@@ -22,6 +23,7 @@ export function Composer({
   disabled,
   placeholder,
   prefillKey,
+  resetKey = "",
   controls,
   mic,
   dictationPhase = "idle",
@@ -35,6 +37,8 @@ export function Composer({
   disabled: boolean;
   placeholder: string;
   prefillKey: number;
+  /** The branch the draft belongs to: when it changes, undo can't bring back the old branch's text. */
+  resetKey?: string;
   controls?: ReactNode;
   mic?: ReactNode;
   dictationPhase?: DictationPhase;
@@ -121,12 +125,21 @@ export function Composer({
     },
   });
 
+  const resetKeyRef = useRef(resetKey);
   useEffect(() => {
-    if (value === appliedRef.current || editor.isDestroyed) return;
+    const branchChanged = resetKeyRef.current !== resetKey;
+    resetKeyRef.current = resetKey;
+    if ((value === appliedRef.current && !branchChanged) || editor.isDestroyed) return;
     appliedRef.current = value;
     editor.commands.setContent(draftToDoc(value), { emitUpdate: false });
     editor.commands.setTextSelection(editor.state.doc.content.size);
-  }, [value, editor]);
+    if (branchChanged) {
+      const { state } = editor;
+      editor.view.updateState(
+        EditorState.create({ doc: state.doc, selection: state.selection, plugins: state.plugins }),
+      );
+    }
+  }, [value, resetKey, editor]);
 
   useEffect(() => {
     if (editor.isEditable !== !disabled) editor.setEditable(!disabled, false);

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   appendDictation,
+  parseDraft,
   cleanLatex,
   docToDraft,
   draftToDoc,
@@ -114,5 +115,31 @@ describe("doc round trip", () => {
 
   it("gives an empty draft for an empty doc", () => {
     expect(docToDraft(draftToDoc(emptyDraft()))).toEqual([]);
+  });
+});
+
+describe("parseDraft", () => {
+  it("reads back text and formula parts exactly, dropping extra fields", () => {
+    const saved = [
+      { type: "text", text: "Solve " },
+      { type: "formula", id: "f1", latex: "x^2", spoken: "x squared", extra: 1 },
+      { type: "text", text: " then check" },
+    ];
+    expect(parseDraft(JSON.parse(JSON.stringify(saved)))).toEqual([
+      { type: "text", text: "Solve " },
+      { type: "formula", id: "f1", latex: "x^2", spoken: "x squared" },
+      { type: "text", text: " then check" },
+    ]);
+  });
+
+  it("treats malformed data as no draft", () => {
+    expect(parseDraft(null)).toBeNull();
+    expect(parseDraft("hello")).toBeNull();
+    expect(parseDraft({ type: "text", text: "x" })).toBeNull();
+    expect(parseDraft([{ type: "text" }])).toBeNull();
+    expect(parseDraft([{ type: "formula", id: "", latex: "x", spoken: "" }])).toBeNull();
+    expect(parseDraft([{ type: "formula", id: "f", latex: 3, spoken: "" }])).toBeNull();
+    expect(parseDraft([{ type: "image" }])).toBeNull();
+    expect(parseDraft([7])).toBeNull();
   });
 });

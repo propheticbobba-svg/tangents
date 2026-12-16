@@ -25,6 +25,33 @@ export function isDraftEmpty(draft: Draft): boolean {
   return draft.every((part) => part.type === "text" && !part.text.trim());
 }
 
+/**
+ * Reads back a saved draft. Anything that is not exactly a list of text and
+ * formula parts gives `null`; extra fields are dropped.
+ */
+export function parseDraft(value: unknown): Draft | null {
+  if (!Array.isArray(value)) return null;
+  const out: Draft = [];
+  for (const part of value as unknown[]) {
+    if (typeof part !== "object" || part === null) return null;
+    const p = part as Record<string, unknown>;
+    if (p.type === "text" && typeof p.text === "string") {
+      out.push({ type: "text", text: p.text });
+    } else if (
+      p.type === "formula" &&
+      typeof p.id === "string" &&
+      p.id !== "" &&
+      typeof p.latex === "string" &&
+      typeof p.spoken === "string"
+    ) {
+      out.push({ type: "formula", id: p.id, latex: p.latex, spoken: p.spoken });
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
 function newId(): string {
   return crypto.randomUUID();
 }

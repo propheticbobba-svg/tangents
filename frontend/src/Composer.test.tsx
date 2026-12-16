@@ -1,3 +1,4 @@
+import type { Editor } from "@tiptap/core";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -89,5 +90,39 @@ describe("Composer", () => {
     const chip = await screen.findByRole("img", { name: "Formula: \\frac{4x^2-2x+6}{3}" });
     expect(chip.querySelector(".katex .mfrac")).not.toBeNull();
     expect(serializeDraft(current)).toBe("Simplify $\\frac{4x^2-2x+6}{3}$");
+  });
+
+  it("undo after switching branch can't bring back the previous branch's text", () => {
+    let open: (next: { branch: string; draft: Draft }) => void = () => {};
+    function Switcher() {
+      const [state, setState] = useState({ branch: "a", draft: emptyDraft() });
+      open = setState;
+      return (
+        <Composer
+          value={state.draft}
+          onChange={(draft) => setState((now) => ({ ...now, draft }))}
+          onSend={vi.fn()}
+          disabled={false}
+          placeholder="Message"
+          prefillKey={0}
+          resetKey={state.branch}
+        />
+      );
+    }
+    render(<Switcher />);
+    const editor = (textbox() as unknown as { editor: Editor }).editor;
+    act(() => {
+      editor.commands.insertContent("secret from branch a");
+    });
+    expect(textbox().textContent).toBe("secret from branch a");
+    act(() => open({ branch: "b", draft: textDraft("branch b") }));
+    expect(textbox().textContent).toBe("branch b");
+    for (let i = 0; i < 3; i += 1) {
+      act(() => {
+        editor.commands.undo();
+      });
+      expect(textbox().textContent).not.toContain("secret from branch a");
+    }
+    expect(textbox().textContent).toBe("branch b");
   });
 });

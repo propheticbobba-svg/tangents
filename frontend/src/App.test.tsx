@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import { App } from "./App";
+import { docToDraft, type Draft } from "./draft";
 import type { Conversation, Message, Thread, ThreadView, Tree } from "./types";
 
 vi.mock("./api");
@@ -197,3 +199,513 @@ describe("Bookmark buttons in the app", () => {
     expect(screen.getByText("answer one")).toBeTruthy();
   });
 });
+
+describe("Per-branch drafts", () => {
+  const KEY = "tangents-branch-state:c1";
+  const OTHER: Conversation = { ...CHAT, id: "c2", goal: "Other chat", goal_snippet: "Other chat", side_chat_count: 0 };
+  const OTHER_CENTER: Thread = { ...CENTER, id: "o-center", conversation_id: "c2", title: "Other chat" };
+  const B: Thread = { ...CENTER, id: "b", parent_thread_id: "center", fork_message_id: "a1", title: "Beta" };
+  const C: Thread = { ...CENTER, id: "c", parent_thread_id: "center", fork_message_id: "a1", title: "Gamma" };
+  const L1: Thread = { ...CENTER, id: "l1", parent_thread_id: "center", fork_message_id: "a1", title: "Level one" };
+  const L2: Thread = { ...CENTER, id: "l2", parent_thread_id: "l1", fork_message_id: "a1", title: "Level two" };
+  const L3: Thread = { ...CENTER, id: "l3", parent_thread_id: "l2", fork_message_id: "a1", title: "Level three" };
+  const FORMULA = { type: "formula" as const, id: "f1", latex: "\\frac{1}{2}", spoken: "one half" };
+
+  let threads: Thread[];
+
+  function useThreads(list: Thread[]) {
+    threads = list;
+    mocked.getTree.mockImplementation(async (id) =>
+      id === "c2"
+        ? ({ conversation_id: "c2", goal: "Other chat", threads: [OTHER_CENTER] } as Tree)
+        : ({ conversation_id: "c1", goal: "Trip", threads } as Tree),
+    );
+    mocked.getMessages.mockImplementation(async (id) => {
+      if (id === "o-center") return serverView(OTHER_CENTER, [msg("ou", "o-center", "user", "hello other")]);
+      const thread = threads.find((t) => t.id === id) ?? CENTER;
+      return serverView(
+        thread,
+        id === "center"
+          ? [msg("u1", "center", "user", "question one"), msg("a1", "center", "assistant", "answer one")]
+          : [msg(`m-${id}`, id, "assistant", `inside ${thread.title}`)],
+      );
+    });
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    useThreads([CENTER, SIDE]);
+  });
+
+  const box = () => screen.getByRole("textbox", { name: "Message" });
+  const editor = () => (box() as unknown as { editor: Editor }).editor;
+  const shownDraft = () => docToDraft(editor().getJSON());
+  function type(content: string | object) {
+    act(() => {
+      editor().commands.insertContent(content);
+    });
+  }
+  function typeFormula() {
+    type({ type: "formula", attrs: { ...FORMULA } });
+  }
+  async function start() {
+    const result = render(<App />);
+    await screen.findByText("answer one");
+    return result;
+  }
+  async function reload(first: { unmount: () => void }) {
+    first.unmount();
+    cleanup();
+    return start();
+  }
+  /** Clicks a branch in the tree and waits for its messages. */
+  async function open(title: string, wait = true) {
+    const target = title === "Trip" ? "answer one" : `inside ${title}`;
+    fireEvent.click(within(document.querySelector("aside")!).getByText(title));
+    if (wait) await screen.findByText(target);
+  }
+  function saved(): Record<string, { draft: Draft }> {
+    const raw = localStorage.getItem(KEY);
+    return raw ? (JSON.parse(raw) as { threads: Record<string, { draft: Draft }> }).threads : {};
+  }
+  function pageHide() {
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+  }
+
+  it("A1 a side chat's draft comes back after visiting another side chat, which never shows it", async () => {
+    useThreads([CENTER, B, C]);
+    await start();
+    await open("Beta");
+    type("Half-written thought about beta");
+    await open("Gamma");
+    expect(shownDraft()).toEqual([]);
+    expect(box().textContent).toBe("");
+    await open("Beta");
+    expect(shownDraft()).toEqual([{ type: "text", text: "Half-written thought about beta" }]);
+    await open("Gamma");
+    expect(box().textContent).toBe("");
+  });
+
+  it("A2 a formula box and dictated text come back as a formula box and text in the same order", async () => {
+    installFakeMic();
+    mocked.transcribe.mockResolvedValue({ text: "then check it" });
+    mocked.parseSpokenMath.mockResolvedValue([{ type: "text", text: "then check it" }]);
+    await start();
+    await open("Side");
+    type("Solve ");
+    typeFormula();
+    await dictate();
+    await waitFor(() => expect(box().textContent).toContain("then check it"));
+    const before = shownDraft();
+    expect(before).toEqual([{ type: "text", text: "Solve " }, FORMULA, { type: "text", text: " then check it" }]);
+
+    await open("Trip");
+    expect(box().textContent).toBe("");
+    await open("Side");
+    expect(shownDraft()).toEqual(before);
+    const chip = screen.getByRole("img", { name: "Formula: \\frac{1}{2}" });
+    const nodes = [...box().querySelectorAll("p")].flatMap((p) => [...p.childNodes]);
+    const order = nodes
+      .map((node) => (node.contains(chip) ? "formula" : (node.textContent ?? "").trim()))
+      .filter(Boolean);
+    expect(order).toEqual(["Solve", "formula", "then check it"]);
+    expect(box().textContent).not.toContain("$");
+  });
+
+  it("A3 a draft three side chats deep survives a reload, formula box included", async () => {
+    useThreads([CENTER, L1, L2, L3]);
+    const first = await start();
+    await open("Level three");
+    type("Deep idea ");
+    typeFormula();
+    await reload(first);
+    expect(box().textContent).toBe("");
+    await open("Level three");
+    expect(shownDraft()).toEqual([{ type: "text", text: "Deep idea " }, FORMULA]);
+    expect(screen.getByRole("img", { name: "Formula: \\frac{1}{2}" })).toBeTruthy();
+  });
+
+  it("A4 main chat, side chat and nested side chat each keep their own draft in any order", async () => {
+    useThreads([CENTER, L1, L2]);
+    await start();
+    type("main draft");
+    await open("Level one");
+    type("side draft");
+    await open("Level two");
+    type("nested draft");
+    for (const [title, value] of [
+      ["Trip", "main draft"],
+      ["Level two", "nested draft"],
+      ["Level one", "side draft"],
+      ["Level two", "nested draft"],
+      ["Trip", "main draft"],
+      ["Level one", "side draft"],
+    ] as const) {
+      await open(title);
+      expect(shownDraft()).toEqual([{ type: "text", text: value }]);
+    }
+  });
+
+  it("A5 quick clicks through three loading branches keep each draft in its own branch", async () => {
+    useThreads([CENTER, L1, B, C]);
+    await start();
+    const pending = new Map<string, (view: ThreadView) => void>();
+    const real = mocked.getMessages.getMockImplementation()!;
+    mocked.getMessages.mockImplementation((id) => new Promise<ThreadView>((resolve) => pending.set(id, resolve)));
+    await open("Level one", false);
+    type("one");
+    await open("Beta", false);
+    type("two");
+    await open("Gamma", false);
+    type("three");
+    // Answers arrive out of order.
+    for (const id of ["c", "l1", "b"]) {
+      const view = await real(id);
+      await act(async () => pending.get(id)!(view));
+    }
+    mocked.getMessages.mockImplementation(real);
+    expect(screen.getByText("inside Gamma")).toBeTruthy();
+    expect(screen.queryByText("inside Beta")).toBeNull();
+    expect(shownDraft()).toEqual([{ type: "text", text: "three" }]);
+    for (const [title, value] of [
+      ["Level one", "one"],
+      ["Beta", "two"],
+      ["Gamma", "three"],
+    ] as const) {
+      await open(title);
+      expect(shownDraft()).toEqual([{ type: "text", text: value }]);
+    }
+    await open("Trip");
+    expect(shownDraft()).toEqual([]);
+    pageHide();
+    expect(Object.keys(saved()).sort()).toEqual(["b", "c", "l1"]);
+  });
+
+  it("dictation that finishes after switching goes to the branch where it started", async () => {
+    installFakeMic();
+    let answer: (value: { text: string }) => void = () => undefined;
+    mocked.transcribe.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    mocked.parseSpokenMath.mockResolvedValue([{ type: "text", text: "spoken in side" }]);
+    await start();
+    await open("Side");
+    type("typed");
+    await dictate();
+    await open("Trip");
+    await act(async () => answer({ text: "spoken in side" }));
+    await waitFor(() => expect(mocked.parseSpokenMath).toHaveBeenCalled());
+    await act(async () => undefined);
+    expect(box().textContent).toBe("");
+    await open("Side");
+    expect(shownDraft()).toEqual([{ type: "text", text: "typed spoken in side" }]);
+  });
+
+  it("A6 a sent message leaves that branch's box empty after leaving, returning and reloading", async () => {
+    mocked.streamMessage.mockImplementation(async (threadId, content, ...rest) => {
+      const onEvent = rest[rest.length - 1] as (event: unknown) => void;
+      onEvent({ event: "user_message", data: msg("sent", threadId, "user", content) });
+    });
+    const first = await start();
+    await open("Side");
+    type("ship it");
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+    await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Chats/ }).hasAttribute("disabled")).toBe(false));
+    expect(mocked.streamMessage.mock.calls[0]![0]).toBe("side");
+    expect(box().textContent).toBe("");
+    await open("Trip");
+    await open("Side");
+    expect(box().textContent).toBe("");
+    await reload(first);
+    await open("Side");
+    expect(box().textContent).toBe("");
+    expect(saved()).toEqual({});
+  });
+
+  it("A7 a failed send brings back the full draft, formula included, and it survives a reload", async () => {
+    mocked.streamMessage.mockImplementation(async (...args) => {
+      const onEvent = args[args.length - 1] as (event: unknown) => void;
+      onEvent({ event: "error", data: { error: "Claude is overloaded" } });
+    });
+    const first = await start();
+    await open("Side");
+    type("Explain ");
+    typeFormula();
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+    await screen.findByText(/Claude is overloaded/);
+    await waitFor(() => expect(screen.getByRole("button", { name: /Chats/ }).hasAttribute("disabled")).toBe(false));
+    expect(shownDraft()).toEqual([{ type: "text", text: "Explain " }, FORMULA]);
+    expect(screen.getByRole("img", { name: "Formula: \\frac{1}{2}" })).toBeTruthy();
+    await reload(first);
+    await open("Side");
+    expect(shownDraft()).toEqual([{ type: "text", text: "Explain " }, FORMULA]);
+    expect(screen.getByRole("img", { name: "Formula: \\frac{1}{2}" })).toBeTruthy();
+  });
+
+  it("a send that throws also gives the draft back to its branch", async () => {
+    mocked.streamMessage.mockRejectedValue(new Error("network down"));
+    const first = await start();
+    await open("Side");
+    type("Try ");
+    typeFormula();
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+    await screen.findByText(/network down/);
+    await waitFor(() => expect(shownDraft()).toEqual([{ type: "text", text: "Try " }, FORMULA]));
+    await reload(first);
+    await open("Side");
+    expect(shownDraft()).toEqual([{ type: "text", text: "Try " }, FORMULA]);
+  });
+
+  it("A8 a draft survives switching chats from the Chats menu, opening a search result and a bookmark", async () => {
+    mocked.listConversations.mockResolvedValue([CHAT, OTHER]);
+    mocked.searchMessages.mockResolvedValue({
+      query: "hello",
+      truncated: false,
+      chats: [{ conversation_id: "c2", conversation_name: "Other chat", total: 1, latest_at: CHAT.created_at }],
+      results: [
+        {
+          conversation_id: "c2",
+          conversation_name: "Other chat",
+          thread_id: "o-center",
+          thread_title: "Other chat",
+          is_side_node: false,
+          message_id: "ou",
+          role: "user",
+          created_at: CHAT.created_at,
+          snippet: "a found message",
+        },
+      ],
+    });
+    mocked.listBookmarks.mockResolvedValue([
+      {
+        message_id: "a1",
+        thread_id: "center",
+        thread_title: "Trip",
+        is_side_node: false,
+        role: "assistant",
+        snippet: "bookmarked answer",
+        created_at: CHAT.created_at,
+      },
+    ]);
+    const draftText = [{ type: "text", text: "keep me" }];
+    async function backToSide() {
+      fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+      fireEvent.click(await screen.findByRole("option", { name: /Trip/ }));
+      await screen.findByText("answer one");
+      expect(box().textContent).toBe("");
+      await open("Side");
+      expect(shownDraft()).toEqual(draftText);
+    }
+
+    await start();
+    await open("Side");
+    type("keep me");
+
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Other chat/ }));
+    await screen.findByText("hello other");
+    expect(box().textContent).toBe("");
+    await backToSide();
+
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    const input = screen.getByRole("searchbox", { name: "Search all chats" });
+    fireEvent.change(input, { target: { value: "hello" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(await screen.findByText("a found message"));
+    await screen.findByText("hello other");
+    expect(box().textContent).toBe("");
+    await backToSide();
+
+    fireEvent.click(screen.getByRole("button", { name: "Bookmarks" }));
+    fireEvent.click(await screen.findByText("bookmarked answer"));
+    await waitFor(() => expect(screen.queryByText("inside Side")).toBeNull());
+    await screen.findByText("answer one");
+    expect(box().textContent).toBe("");
+    await open("Side");
+    expect(shownDraft()).toEqual(draftText);
+  });
+
+  it("A9 deleting a branch or a conversation removes their saved drafts", async () => {
+    useThreads([CENTER, L1, L2, L3]);
+    mocked.listConversations.mockResolvedValue([CHAT, OTHER]);
+    localStorage.setItem(
+      "tangents-branch-state:c2",
+      JSON.stringify({ v: 1, threads: { "o-center": { draft: [{ type: "text", text: "other draft" }] } } }),
+    );
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await start();
+    type("main");
+    await open("Level one");
+    type("one");
+    await open("Level two");
+    type("two");
+    await open("Level three");
+    type("three");
+    pageHide();
+    expect(Object.keys(saved()).sort()).toEqual(["center", "l1", "l2", "l3"]);
+
+    // A failed delete keeps the drafts.
+    mocked.deleteThread.mockRejectedValueOnce(new Error("nope"));
+    fireEvent.click(document.querySelector('button[aria-label="Delete Level two"]')!);
+    await screen.findByText("nope");
+    expect(Object.keys(saved()).sort()).toEqual(["center", "l1", "l2", "l3"]);
+
+    mocked.deleteThread.mockResolvedValue(undefined as never);
+    useThreads([CENTER, L1]);
+    fireEvent.click(document.querySelector('button[aria-label="Delete Level two"]')!);
+    await waitFor(() => expect(Object.keys(saved()).sort()).toEqual(["center", "l1"]));
+    await screen.findByText("inside Level one");
+    expect(shownDraft()).toEqual([{ type: "text", text: "one" }]);
+
+    // Deleting a conversation that is not open removes all of its drafts.
+    mocked.deleteConversation.mockResolvedValue(undefined as never);
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Other chat" }));
+    await waitFor(() => expect(localStorage.getItem("tangents-branch-state:c2")).toBeNull());
+    expect(Object.keys(saved()).sort()).toEqual(["center", "l1"]);
+
+    // Deleting the open conversation removes its drafts too.
+    mocked.listConversations.mockResolvedValue([CHAT]);
+    fireEvent.click(screen.getByRole("button", { name: "Delete Trip" }));
+    await waitFor(() => expect(localStorage.getItem(KEY)).toBeNull());
+    confirm.mockRestore();
+  });
+
+  it("A10 typing, saving, restoring and clearing a draft makes no server request", async () => {
+    const fetchSpy = vi.fn(() => Promise.reject(new Error("no network in tests")));
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      await start();
+      await open("Side");
+      vi.clearAllMocks();
+      const calls = () =>
+        Object.entries(mocked)
+          .filter(([, fn]) => typeof fn === "function" && "mock" in fn && (fn as { mock: { calls: unknown[] } }).mock.calls.length > 0)
+          .map(([name]) => name);
+
+      type("private thought ");
+      typeFormula();
+      pageHide();
+      expect(saved().side).toBeTruthy();
+      expect(calls()).toEqual([]);
+
+      await open("Trip");
+      await open("Side");
+      expect(shownDraft()).toEqual([{ type: "text", text: "private thought " }, FORMULA]);
+      // Moving between branches loads their messages, as it always did; nothing else.
+      expect(calls()).toEqual(["getMessages"]);
+      vi.clearAllMocks();
+
+      act(() => {
+        editor().commands.clearContent(true);
+      });
+      pageHide();
+      expect(saved().side).toBeUndefined();
+      expect(calls()).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  it("A11 drafts still follow their branch when the browser refuses storage, with no error shown", async () => {
+    const working = globalThis.localStorage;
+    const refuse = () => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+    // Storage is full: nothing can be written (reads find nothing saved).
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: refuse, removeItem: refuse, clear: refuse });
+    try {
+      useThreads([CENTER, B, C]);
+      await start();
+      type("main words");
+      await open("Beta");
+      type("beta words");
+      pageHide();
+      await open("Gamma");
+      type("gamma words");
+      await open("Beta");
+      expect(shownDraft()).toEqual([{ type: "text", text: "beta words" }]);
+      await open("Trip");
+      expect(shownDraft()).toEqual([{ type: "text", text: "main words" }]);
+      await open("Gamma");
+      expect(shownDraft()).toEqual([{ type: "text", text: "gamma words" }]);
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(document.body.textContent).not.toMatch(/quota|couldn't save|could not save/i);
+    } finally {
+      vi.stubGlobal("localStorage", working);
+    }
+  });
+
+  it("A12 a blank or spaces-only draft leaves no saved record", async () => {
+    await start();
+    await open("Side");
+    type("    ");
+    pageHide();
+    expect(saved().side).toBeUndefined();
+    expect(localStorage.getItem(KEY)).toBeNull();
+
+    type("words");
+    pageHide();
+    expect(saved().side).toBeTruthy();
+    act(() => {
+      editor().commands.setContent(
+        { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "   " }] }] },
+        { emitUpdate: true },
+      );
+    });
+    pageHide();
+    expect(saved().side).toBeUndefined();
+    expect(localStorage.getItem(KEY)).toBeNull();
+  });
+});
+
+let speakNow = () => {};
+
+/** A microphone that records one loud buffer, so dictation runs through the real mic button. */
+function installFakeMic() {
+  const processors: { onaudioprocess: ((event: unknown) => void) | null }[] = [];
+  class FakeAudioContext {
+    sampleRate = 16000;
+    state = "running";
+    destination = {};
+    createMediaStreamSource() {
+      return { connect: () => {}, disconnect: () => {} };
+    }
+    createScriptProcessor() {
+      const processor = { onaudioprocess: null, connect: () => {}, disconnect: () => {} };
+      processors.push(processor);
+      return processor;
+    }
+    createGain() {
+      return { gain: { value: 1 }, connect: () => {}, disconnect: () => {} };
+    }
+    close() {
+      this.state = "closed";
+      return Promise.resolve();
+    }
+  }
+  (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop: () => {} }] }) },
+  });
+  speakNow = () => {
+    const samples = new Float32Array(16000).fill(0.5);
+    processors[processors.length - 1]?.onaudioprocess?.({ inputBuffer: { getChannelData: () => samples } });
+  };
+}
+
+/** Presses Dictate, speaks, and presses Stop. */
+async function dictate() {
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Dictate" }));
+  });
+  await screen.findByRole("button", { name: "Stop dictating" });
+  speakNow();
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Stop dictating" }));
+  });
+}
