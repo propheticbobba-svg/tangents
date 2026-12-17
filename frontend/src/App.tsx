@@ -18,7 +18,7 @@ import {
 import { ChatPane } from "./ChatPane";
 import { ChatsMenu, UNTITLED_CHAT, sortChats } from "./ChatsMenu";
 import { appendDictation, emptyDraft, isDraftEmpty, serializeDraft, textDraft, type Draft, type SpokenPart } from "./draft";
-import { createBranchState } from "./branchState";
+import { createBranchState, loadOpenBranch, saveOpenBranch } from "./branchState";
 import { DocumentsPanel } from "./DocumentsPanel";
 import { MicButton, type DictationPhase } from "./MicButton";
 import { ResizeHandle } from "./ResizeHandle";
@@ -274,13 +274,24 @@ export function App() {
     listConversations()
       .then(async (list) => {
         setConversations(list);
-        if (list[0]) await openConversation(list[0].id);
+        // Reopen where the user left off; a gone chat falls back to the first one,
+        // a gone branch to that chat's main chat (inside openConversation).
+        const saved = loadOpenBranch();
+        if (saved && list.some((item) => item.id === saved.conversationId)) {
+          await openConversation(saved.conversationId, saved.threadId);
+        } else if (list[0]) await openConversation(list[0].id);
       })
       .catch((err: unknown) => {
         setError(err instanceof Error ? err.message : "Could not reach the server");
       })
       .finally(() => setBooting(false));
   }, []);
+
+  // Remember the open chat and branch so a reload comes back here. Never writes
+  // "nothing", so the first render can't forget the place before boot reads it.
+  useEffect(() => {
+    if (conversationId && threadId) saveOpenBranch({ conversationId, threadId });
+  }, [conversationId, threadId]);
 
   async function refreshLists(id: string) {
     const [nextTree, list] = await Promise.all([getTree(id), listConversations()]);
@@ -321,6 +332,7 @@ export function App() {
         await openConversation(next.id);
       } else {
         navSeq.current += 1;
+        saveOpenBranch(null);
         shownRef.current = null;
         setShown(null);
         setConversationId(null);
