@@ -1,3 +1,4 @@
+import { cloneElement } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatPane } from "./ChatPane";
@@ -208,5 +209,30 @@ describe("ChatPane jump to a search match", () => {
     expect(screen.getByRole("status").textContent).toContain("couldn't be found");
     expect(document.querySelector(".jump-highlight")).toBeNull();
     expect(article("m0")).not.toBeNull();
+  });
+});
+
+describe("ChatPane reading place", () => {
+  it("restores the raw position when the anchor message is gone", () => {
+    const tops = new WeakMap<Element, number>();
+    Object.defineProperty(HTMLElement.prototype, "scrollTop", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return tops.get(this) ?? 0;
+      },
+      set(this: HTMLElement, value: number) {
+        tops.set(this, value);
+      },
+    });
+    try {
+      const memory = { get: vi.fn(() => ({ id: "deleted", offset: 30, top: 420 })), set: vi.fn() };
+      render(cloneElement(pane(null), { scrollMemory: memory }));
+      const list = document.querySelector<HTMLElement>("[data-scroll-list]")!;
+      expect(list.scrollTop).toBe(420);
+      expect(scrolled).toEqual([]);
+      expect(memory.set).not.toHaveBeenCalled();
+    } finally {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollTop;
+    }
   });
 });

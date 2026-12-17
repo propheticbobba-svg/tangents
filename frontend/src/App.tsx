@@ -118,6 +118,11 @@ export function App() {
   const [sidebarWidth, setSidebarWidth] = useState(() => clampSidebarWidth(loadSidebarWidth()));
   const asideRef = useRef<HTMLElement>(null);
   const [branchState] = useState(createBranchState);
+  const [scrollMemory] = useState(() => ({
+    get: branchState.getScroll,
+    set: branchState.setScroll,
+    flush: branchState.flush,
+  }));
   // Bumped by every navigation; a load that finishes after a newer one started is dropped.
   const navSeq = useRef(0);
   // The branch where the main mic started listening; its words go there.
@@ -741,6 +746,7 @@ export function App() {
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-visible">
           <ChatPane
             jump={jump}
+            scrollMemory={scrollMemory}
             view={view}
             goal={tree?.goal ?? null}
             streaming={streaming}

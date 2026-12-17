@@ -15,7 +15,13 @@ export const BRANCH_STATE_PREFIX = "tangents-branch-state:";
 const VERSION = 1;
 const SAVE_DELAY_MS = 300;
 
-export type ThreadRecord = { draft?: Draft };
+/**
+ * Where a branch's message list was scrolled: the first visible message, how far
+ * the list was scrolled past its top, and the raw scrollTop as a fallback.
+ */
+export type ScrollSpot = { id: string; offset: number; top: number };
+
+export type ThreadRecord = { draft?: Draft; scroll?: ScrollSpot };
 type ConversationRecord = Record<string, ThreadRecord>;
 
 export type BranchState = {
@@ -23,6 +29,9 @@ export type BranchState = {
   /** An empty or whitespace-only draft removes the record. */
   setDraft(conversationId: string, threadId: string, draft: Draft): void;
   clearDraft(conversationId: string, threadId: string): void;
+  getScroll(conversationId: string, threadId: string): ScrollSpot | null;
+  /** null forgets the place, so the branch opens at its latest message. */
+  setScroll(conversationId: string, threadId: string, spot: ScrollSpot | null): void;
   /** Threads of this conversation that have a non-empty draft. */
   draftThreads(conversationId: string): string[];
   removeThread(conversationId: string, threadId: string): void;
@@ -46,6 +55,15 @@ function defaultStorage(): StorageLike | null {
   }
 }
 
+function parseScroll(value: unknown): ScrollSpot | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { id, offset, top } = value as Record<string, unknown>;
+  if (typeof id !== "string" || id === "") return undefined;
+  if (typeof offset !== "number" || !Number.isFinite(offset)) return undefined;
+  if (typeof top !== "number" || !Number.isFinite(top) || top < 0) return undefined;
+  return { id, offset, top };
+}
+
 function parseRecord(raw: string | null): ConversationRecord {
   if (!raw) return {};
   let data: unknown;
@@ -60,8 +78,12 @@ function parseRecord(raw: string | null): ConversationRecord {
   const out: ConversationRecord = {};
   for (const [threadId, value] of Object.entries(threads as Record<string, unknown>)) {
     if (typeof value !== "object" || value === null) continue;
+    const thread: ThreadRecord = {};
     const draft = parseDraft((value as { draft?: unknown }).draft);
-    if (draft && !isDraftEmpty(draft)) out[threadId] = { draft };
+    if (draft && !isDraftEmpty(draft)) thread.draft = draft;
+    const scroll = parseScroll((value as { scroll?: unknown }).scroll);
+    if (scroll) thread.scroll = scroll;
+    if (Object.keys(thread).length > 0) out[threadId] = thread;
   }
   return out;
 }
@@ -130,6 +152,22 @@ export function createBranchState(storage: StorageLike | null = defaultStorage()
     },
     clearDraft(conversationId, threadId) {
       dropThread(load(conversationId), threadId, "draft");
+      touch(conversationId);
+    },
+    getScroll(conversationId, threadId) {
+      const spot = load(conversationId)[threadId]?.scroll;
+      return spot ? { ...spot } : null;
+    },
+    setScroll(conversationId, threadId, spot) {
+      const record = load(conversationId);
+      const current = record[threadId]?.scroll;
+      if (spot === null) {
+        if (!current) return;
+        dropThread(record, threadId, "scroll");
+      } else {
+        if (current && current.id === spot.id && current.offset === spot.offset && current.top === spot.top) return;
+        record[threadId] = { ...record[threadId], scroll: { ...spot } };
+      }
       touch(conversationId);
     },
     draftThreads(conversationId) {
