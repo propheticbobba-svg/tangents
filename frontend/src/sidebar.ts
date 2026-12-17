@@ -1,3 +1,5 @@
+import { readSetting, writeSetting } from "./storage";
+
 const STORAGE_KEY = "tangents-sidebar-width";
 const MIN_CHAT_WIDTH = 360;
 
@@ -13,10 +15,10 @@ export function clampSidebarWidth(width: number, viewport = window.innerWidth): 
 }
 
 export function loadSidebarWidth(): number {
-  const stored = Number(localStorage.getItem(STORAGE_KEY));
+  const stored = Number(readSetting(STORAGE_KEY));
   return Number.isFinite(stored) && stored > 0 ? stored : DEFAULT_SIDEBAR_WIDTH;
 }
 
 export function saveSidebarWidth(width: number) {
-  localStorage.setItem(STORAGE_KEY, String(Math.round(width)));
+  writeSetting(STORAGE_KEY, String(Math.round(width)));
 }

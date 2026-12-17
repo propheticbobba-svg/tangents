@@ -709,3 +709,117 @@ async function dictate() {
     fireEvent.click(screen.getByRole("button", { name: "Stop dictating" }));
   });
 }
+
+describe("When the browser blocks saved data", () => {
+  const DOC = { id: "d1", filename: "notes.pdf", title: "Notes", created_at: "2026-01-01T00:00:00Z", chunk_count: 1 };
+  const switchNamed = (name: string) => screen.getByRole("switch", { name });
+  const SWITCHES = ["Search the web", "Search this conversation's documents", "Let Claude draw charts"];
+  const themeButton = () => screen.getByRole("button", { name: /^(Light|Dark)$/ });
+
+  /** Runs `body` with a localStorage that throws on every read and write. */
+  async function withBlockedStorage(body: () => Promise<void>) {
+    const working = globalThis.localStorage;
+    const refuse = () => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    };
+    vi.stubGlobal("localStorage", { getItem: refuse, setItem: refuse, removeItem: refuse, clear: refuse, key: refuse });
+    try {
+      await body();
+    } finally {
+      vi.stubGlobal("localStorage", working);
+    }
+  }
+
+  function expectNoError() {
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/insecure|SecurityError|something went wrong|couldn't save/i);
+  }
+
+  beforeEach(() => {
+    mocked.listDocuments.mockResolvedValue([DOC]);
+  });
+
+  it("A1 the app opens to the chat when every read of saved data throws, with no error shown", async () => {
+    await withBlockedStorage(async () => {
+      render(<App />);
+      expect(await screen.findByText("answer one")).toBeTruthy();
+      expectNoError();
+      cleanup();
+
+      mocked.listConversations.mockResolvedValue([]);
+      render(<App />);
+      expect(await screen.findByText("A center node, and side nodes for the tangents.")).toBeTruthy();
+      expectNoError();
+    });
+  });
+
+  it("A2 with saved data unreadable the theme is dark and Web, Docs and Charts are off", async () => {
+    await withBlockedStorage(async () => {
+      render(<App />);
+      await screen.findByText("answer one");
+      expect(document.documentElement.classList.contains("dark")).toBe(true);
+      expect(themeButton().textContent).toContain("Light");
+      for (const name of SWITCHES) expect(switchNamed(name).getAttribute("aria-checked")).toBe("false");
+    });
+  });
+
+  it("A3 the theme toggle and the Web, Docs and Charts switches still work when saving throws", async () => {
+    await withBlockedStorage(async () => {
+      render(<App />);
+      await screen.findByText("answer one");
+      await waitFor(() => expect((switchNamed(SWITCHES[1]!) as HTMLButtonElement).disabled).toBe(false));
+
+      fireEvent.click(themeButton());
+      expect(document.documentElement.classList.contains("dark")).toBe(false);
+      expect(themeButton().textContent).toContain("Dark");
+      fireEvent.click(themeButton());
+      expect(document.documentElement.classList.contains("dark")).toBe(true);
+
+      for (const name of SWITCHES) {
+        fireEvent.click(switchNamed(name));
+        expect(switchNamed(name).getAttribute("aria-checked")).toBe("true");
+      }
+      expectNoError();
+    });
+  });
+
+  it("A4 choosing a model still shows it as chosen when saved data is blocked", async () => {
+    await withBlockedStorage(async () => {
+      render(<App />);
+      await screen.findByText("answer one");
+      const menuButton = () => screen.getByRole("button", { name: /^Model and effort, / });
+      expect(menuButton().textContent).toContain("Sonnet 5.5");
+
+      fireEvent.click(menuButton());
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /Opus 5\.5/ }));
+      expect(menuButton().textContent).toContain("Opus 5.5");
+
+      // Picking a model leaves the menu open, showing which one is chosen.
+      const menu = screen.getByRole("menu", { name: "Model and effort" });
+      expect(within(menu).getByRole("menuitemradio", { name: /Opus 5\.5/ }).getAttribute("aria-checked")).toBe("true");
+      expect(within(menu).getByRole("menuitemradio", { name: /Sonnet 5\.5/ }).getAttribute("aria-checked")).toBe("false");
+      expectNoError();
+    });
+  });
+
+  it("A5 with saving working a chosen theme and a turned-on switch are still set after a reload", async () => {
+    localStorage.clear();
+    const first = render(<App />);
+    await screen.findByText("answer one");
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    fireEvent.click(themeButton());
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    await waitFor(() => expect((switchNamed(SWITCHES[1]!) as HTMLButtonElement).disabled).toBe(false));
+    for (const name of SWITCHES) fireEvent.click(switchNamed(name));
+
+    first.unmount();
+    document.documentElement.classList.add("dark");
+    render(<App />);
+    await screen.findByText("answer one");
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(themeButton().textContent).toContain("Dark");
+    await waitFor(() => expect((switchNamed(SWITCHES[1]!) as HTMLButtonElement).disabled).toBe(false));
+    for (const name of SWITCHES) expect(switchNamed(name).getAttribute("aria-checked")).toBe("true");
+    localStorage.clear();
+  });
+});
