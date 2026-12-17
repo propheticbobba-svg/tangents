@@ -1,3 +1,5 @@
+import { readSetting, writeSetting } from "./storage";
+
 // Current Claude API lineup. https://platform.claude.com/docs/en/about-claude/models/overview
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -38,7 +40,7 @@ export function modelInfo(id: ModelId) {
 }
 
 export function loadModel(): ModelId {
-  const stored = localStorage.getItem(STORAGE_KEY);
+  const stored = readSetting(STORAGE_KEY);
   if (stored === "claude-haiku-4-5") {
     saveModel("claude-haiku-5-5");
     return "claude-haiku-5-5";
@@ -48,11 +50,11 @@ export function loadModel(): ModelId {
 }
 
 export function saveModel(model: ModelId) {
-  localStorage.setItem(STORAGE_KEY, model);
+  writeSetting(STORAGE_KEY, model);
 }
 
 function readEffortMap(): Partial<Record<ModelId, Effort>> {
-  const raw = localStorage.getItem(EFFORT_KEY);
+  const raw = readSetting(EFFORT_KEY);
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -73,13 +75,13 @@ export function loadEffort(id: ModelId): Effort | null {
 export function saveEffort(id: ModelId, level: Effort) {
   const map = readEffortMap();
   map[id] = level;
-  localStorage.setItem(EFFORT_KEY, JSON.stringify(map));
+  writeSetting(EFFORT_KEY, JSON.stringify(map));
 }
 
 export function loadExtendedThinking(): boolean {
-  return localStorage.getItem(EXTENDED_KEY) === "1";
+  return readSetting(EXTENDED_KEY) === "1";
 }
 
 export function saveExtendedThinking(value: boolean) {
-  localStorage.setItem(EXTENDED_KEY, value ? "1" : "0");
+  writeSetting(EXTENDED_KEY, value ? "1" : "0");
 }
