@@ -29,6 +29,7 @@ export function ChatPane({
   error,
   draft,
   prefillKey,
+  draftKey = "",
   onDraft,
   onSend,
   onFork,
@@ -54,6 +55,8 @@ export function ChatPane({
   error: string | null;
   draft: Draft;
   prefillKey: number;
+  /** Which branch the draft belongs to; a change resets the undo history. */
+  draftKey?: string;
   onDraft: (value: Draft) => void;
   onSend: () => void;
   onFork: (messageId: string) => void;
@@ -210,6 +213,7 @@ export function ChatPane({
         onSend={onSend}
         disabled={sending || !view}
         prefillKey={prefillKey}
+        resetKey={draftKey}
         controls={controls}
         mic={mic}
         dictationPhase={dictationPhase}

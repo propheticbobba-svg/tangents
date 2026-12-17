@@ -17,7 +17,8 @@ import {
 } from "./api";
 import { ChatPane } from "./ChatPane";
 import { ChatsMenu, UNTITLED_CHAT, sortChats } from "./ChatsMenu";
-import { appendDictation, emptyDraft, isDraftEmpty, serializeDraft, textDraft, type Draft } from "./draft";
+import { appendDictation, emptyDraft, isDraftEmpty, serializeDraft, textDraft, type Draft, type SpokenPart } from "./draft";
+import { createBranchState } from "./branchState";
 import { DocumentsPanel } from "./DocumentsPanel";
 import { MicButton, type DictationPhase } from "./MicButton";
 import { ResizeHandle } from "./ResizeHandle";
@@ -68,6 +69,8 @@ function subtreeIds(threads: Thread[], rootId: string): Set<string> {
   return ids;
 }
 
+const NO_DRAFT: Draft = emptyDraft();
+
 function toggleClass(on: boolean): string {
   return `btn-ghost glow-ring shrink-0 max-md:min-h-11${
     on ? " !border-accent !bg-accent !text-[var(--on-accent)] font-semibold" : ""
@@ -91,7 +94,8 @@ export function App() {
   const [tree, setTree] = useState<Tree | null>(null);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [view, setView] = useState<ThreadView | null>(null);
-  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  // The draft the message box shows, and the branch it was written in.
+  const [shown, setShown] = useState<{ conv: string; thread: string; draft: Draft } | null>(null);
   const [dictationPhase, setDictationPhase] = useState<DictationPhase>("idle");
   const [formulaMic, setFormulaMic] = useState<string | null>(null);
   const [prefillKey, setPrefillKey] = useState(0);
@@ -113,10 +117,66 @@ export function App() {
   const [chatsError, setChatsError] = useState<string | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(() => clampSidebarWidth(loadSidebarWidth()));
   const asideRef = useRef<HTMLElement>(null);
+  const [branchState] = useState(createBranchState);
+  // Bumped by every navigation; a load that finishes after a newer one started is dropped.
+  const navSeq = useRef(0);
+  // The branch where the main mic started listening; its words go there.
+  const dictationBranch = useRef<{ conv: string; thread: string } | null>(null);
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+
+  /** Opens a branch's saved draft in the message box. */
+  function showBranch(conv: string, thread: string) {
+    branchState.flush();
+    const next = { conv, thread, draft: branchState.getDraft(conv, thread) };
+    shownRef.current = next;
+    setShown(next);
+  }
+
+  /** Saves a branch's draft and shows it if that branch is in the box. */
+  function putDraft(conv: string, thread: string, draft: Draft) {
+    branchState.setDraft(conv, thread, draft);
+    const current = shownRef.current;
+    if (current && current.conv === conv && current.thread === thread) {
+      const next = { ...current, draft };
+      shownRef.current = next;
+      setShown(next);
+    }
+  }
+
+  function editDraft(next: Draft) {
+    const current = shownRef.current;
+    if (current) putDraft(current.conv, current.thread, next);
+  }
+
+  function dictated(parts: SpokenPart[]) {
+    const target = dictationBranch.current ?? shownRef.current;
+    if (!target) return;
+    putDraft(target.conv, target.thread, appendDictation(branchState.getDraft(target.conv, target.thread), parts));
+  }
+
+  useEffect(() => {
+    function save() {
+      branchState.flush();
+    }
+    function onVisibility() {
+      if (document.visibilityState === "hidden") save();
+    }
+    window.addEventListener("pagehide", save);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", save);
+      document.removeEventListener("visibilitychange", onVisibility);
+      save();
+    };
+  }, [branchState]);
 
 
-  async function openConversation(id: string, preferredThreadId?: string) {
+  /** Opens a conversation; false when a newer navigation overtook it. */
+  async function openConversation(id: string, preferredThreadId?: string): Promise<boolean> {
+    const seq = ++navSeq.current;
     const [nextTree, nextDocuments] = await Promise.all([getTree(id), listDocuments(id)]);
+    if (seq !== navSeq.current) return false;
     setConversationId(id);
     setTree(nextTree);
     setDocuments(nextDocuments);
@@ -127,7 +187,15 @@ export function App() {
         ? preferredThreadId
         : (center?.id ?? null);
     setThreadId(nextThread);
-    setView(nextThread ? await getMessages(nextThread) : null);
+    if (nextThread) showBranch(id, nextThread);
+    else {
+      shownRef.current = null;
+      setShown(null);
+    }
+    const nextView = nextThread ? await getMessages(nextThread) : null;
+    if (seq !== navSeq.current) return false;
+    setView(nextView);
+    return true;
   }
 
   const pinSaving = useRef(false);
@@ -224,7 +292,6 @@ export function App() {
     if (sending) return;
     setMenuOpen(false);
     setError(null);
-    setDraft(emptyDraft());
     try {
       const created = await createConversation();
       setConversations(await listConversations());
@@ -243,16 +310,19 @@ export function App() {
     setError(null);
     try {
       await deleteConversation(id);
+      branchState.removeConversation(id);
       const index = conversations.findIndex((item) => item.id === id);
       const remaining = conversations.filter((item) => item.id !== id);
       setConversations(remaining);
       if (id !== conversationId) return;
-      setDraft(emptyDraft());
       setStreaming(null);
       const next = remaining[index] ?? remaining[index - 1] ?? null;
       if (next) {
         await openConversation(next.id);
       } else {
+        navSeq.current += 1;
+        shownRef.current = null;
+        setShown(null);
         setConversationId(null);
         setTree(null);
         setDocuments([]);
@@ -281,12 +351,18 @@ export function App() {
     setError(null);
     try {
       await deleteThread(id);
-      setTree(await getTree(conversationId));
+      branchState.removeThreads(conversationId, subtree);
+      branchState.flush();
       if (threadId !== null && subtree.has(threadId)) {
-        setDraft(emptyDraft());
         setStreaming(null);
+        const seq = ++navSeq.current;
         setThreadId(parentId);
-        setView(await getMessages(parentId));
+        showBranch(conversationId, parentId);
+        setTree(await getTree(conversationId));
+        const parentView = await getMessages(parentId);
+        if (seq === navSeq.current) setView(parentView);
+      } else {
+        setTree(await getTree(conversationId));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not delete that node");
@@ -296,7 +372,6 @@ export function App() {
   async function pickConversation(id: string) {
     if (sending || id === conversationId) return;
     setError(null);
-    setDraft(emptyDraft());
     setStreaming(null);
     setJump(null);
     await openConversation(id);
@@ -306,11 +381,11 @@ export function App() {
     if (sending) return;
     setMenuOpen(false);
     setError(null);
-    setDraft(emptyDraft());
     setStreaming(null);
     try {
-      await openConversation(targetConversationId, targetThreadId);
-      setJump({ messageId, nonce: Date.now() });
+      if (await openConversation(targetConversationId, targetThreadId)) {
+        setJump({ messageId, nonce: Date.now() });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not open that result");
     }
@@ -321,24 +396,42 @@ export function App() {
   }
 
   async function selectThread(id: string) {
-    if (sending || id === threadId) return;
+    if (sending || id === threadId || !conversationId) return;
     setError(null);
-    setDraft(emptyDraft());
     setStreaming(null);
     setJump(null);
+    const seq = ++navSeq.current;
+    setThreadId(id);
+    showBranch(conversationId, id);
     try {
-      setThreadId(id);
-      setView(await getMessages(id));
+      const next = await getMessages(id);
+      if (seq === navSeq.current) setView(next);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not open that node");
+      if (seq === navSeq.current) setError(err instanceof Error ? err.message : "Could not open that node");
     }
   }
 
-  async function send(targetThreadId: string, content: string, restore?: Draft) {
+  async function send(targetConversationId: string, targetThreadId: string, content: string, restore?: Draft) {
     setMenuOpen(false);
     setSending(true);
     setError(null);
-    setDraft(emptyDraft());
+    // The box empties now; the saved draft goes once the server accepts the message.
+    const open = shownRef.current;
+    if (open && open.conv === targetConversationId && open.thread === targetThreadId) {
+      const cleared = { ...open, draft: emptyDraft() };
+      shownRef.current = cleared;
+      setShown(cleared);
+    }
+    const accepted = () => {
+      if (!restore) return;
+      branchState.clearDraft(targetConversationId, targetThreadId);
+      branchState.flush();
+    };
+    // A failed send gives the branch it came from its draft back, formulas included.
+    const giveBack = () => {
+      putDraft(targetConversationId, targetThreadId, restore ?? textDraft(content));
+      branchState.flush();
+    };
     const info = modelInfo(model);
     setStreaming({
       text: "",
@@ -361,6 +454,7 @@ export function App() {
         (info.thinking as "adaptive" | "extended") === "extended" && extended,
         (event) => {
         if (event.event === "user_message") {
+          accepted();
           setView((current) =>
             current && current.thread.id === targetThreadId
               ? { ...current, messages: [...current.messages, event.data] }
@@ -408,18 +502,19 @@ export function App() {
         } else if (event.event === "error") {
           failed = true;
           setError(event.data.error);
-          setDraft(restore ?? textDraft(content));
+          giveBack();
           setStreaming(null);
         }
       },
       );
+      if (!failed) accepted();
       if (conversationId) await refreshLists(conversationId);
       const fresh = await getMessages(targetThreadId);
       setView((current) => (current && current.thread.id === targetThreadId ? fresh : current));
-      if (failed) setDraft(restore ?? textDraft(content));
+      if (failed) giveBack();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not send");
-      setDraft(restore ?? textDraft(content));
+      giveBack();
       try {
         const fresh = await getMessages(targetThreadId);
         setView((current) => (current && current.thread.id === targetThreadId ? fresh : current));
@@ -438,21 +533,24 @@ export function App() {
     let handedOff = false;
     try {
       const thread = await createThread(messageId);
-      setTree(await getTree(conversationId));
+      const nextTree = await getTree(conversationId);
+      const seq = ++navSeq.current;
+      setTree(nextTree);
       setThreadId(thread.id);
-      setView(await getMessages(thread.id));
+      // A quote-fork's quote is the new branch's draft.
+      if (mode === "quote" && selection) {
+        branchState.setDraft(conversationId, thread.id, textDraft(quoteText(selection)));
+      }
+      showBranch(conversationId, thread.id);
+      const nextView = await getMessages(thread.id);
+      if (seq === navSeq.current) setView(nextView);
       setError(null);
       if (mode === "explain" && selection) {
         handedOff = true;
-        await send(thread.id, `${quoteText(selection)}Explain this.`);
+        await send(conversationId, thread.id, `${quoteText(selection)}Explain this.`);
         return;
       }
-      if (mode === "quote" && selection) {
-        setDraft(textDraft(quoteText(selection)));
-        setPrefillKey((value) => value + 1);
-      } else {
-        setDraft(emptyDraft());
-      }
+      if (mode === "quote" && selection) setPrefillKey((value) => value + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not fork");
     } finally {
@@ -648,13 +746,14 @@ export function App() {
             streaming={streaming}
             sending={sending}
             error={error}
-            draft={draft}
+            draft={shown?.draft ?? NO_DRAFT}
+            draftKey={shown ? `${shown.conv}:${shown.thread}` : ""}
             prefillKey={prefillKey}
-            onDraft={setDraft}
+            onDraft={editDraft}
             onSend={() => {
-              if (!threadId || isDraftEmpty(draft)) return;
-              const content = serializeDraft(draft).trim();
-              if (content) void send(threadId, content, draft);
+              if (!shown || isDraftEmpty(shown.draft)) return;
+              const content = serializeDraft(shown.draft).trim();
+              if (content) void send(shown.conv, shown.thread, content, shown.draft);
             }}
             onToggleBookmark={(messageId, next) => void toggleBookmark(messageId, next)}
             onFork={(messageId) => void forkFrom(messageId, "open")}
@@ -685,11 +784,15 @@ export function App() {
             mic={
               <MicButton
                 disabled={sending || !view || formulaMic !== null}
-                onText={(parts) => setDraft((current) => appendDictation(current, parts))}
+                onText={dictated}
                 onError={setError}
                 onPhase={(phase) => {
                   setDictationPhase(phase);
-                  if (phase === "listening") setError(null);
+                  if (phase === "listening") {
+                    const current = shownRef.current;
+                    dictationBranch.current = current && { conv: current.conv, thread: current.thread };
+                    setError(null);
+                  }
                 }}
               />
             }
@@ -698,7 +801,7 @@ export function App() {
             onFormulaMic={setFormulaMic}
             onComposerError={setError}
             onContinue={() => {
-              if (threadId && !sending) void send(threadId, "Continue");
+              if (conversationId && threadId && !sending) void send(conversationId, threadId, "Continue");
             }}
           />
           <aside
