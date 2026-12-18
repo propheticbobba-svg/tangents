@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createBranchState, storageKey, type StorageLike } from "./branchState";
+import {
+  BRANCH_STATE_PREFIX,
+  createBranchState,
+  loadOpenBranch,
+  OPEN_BRANCH_KEY,
+  saveOpenBranch,
+  storageKey,
+  type StorageLike,
+} from "./branchState";
 import { textDraft, type Draft } from "./draft";
 
 function memoryStorage(): StorageLike & { data: Map<string, string> } {
@@ -225,5 +233,46 @@ describe("branch state store", () => {
     store.clearDraft("c1", "a");
     store.removeConversation("c1");
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("remembered open branch", () => {
+  it("saves and loads the open chat and branch, and null forgets it", () => {
+    const storage = memoryStorage();
+    expect(loadOpenBranch(storage)).toBeNull();
+    saveOpenBranch({ conversationId: "c2", threadId: "t9" }, storage);
+    expect(loadOpenBranch(storage)).toEqual({ conversationId: "c2", threadId: "t9" });
+    expect(OPEN_BRANCH_KEY.startsWith(BRANCH_STATE_PREFIX)).toBe(false);
+    saveOpenBranch(null, storage);
+    expect(storage.data.has(OPEN_BRANCH_KEY)).toBe(false);
+    expect(loadOpenBranch(storage)).toBeNull();
+  });
+
+  it("treats malformed or wrongly shaped saved data as nothing saved", () => {
+    const storage = memoryStorage();
+    for (const raw of [
+      "{not json",
+      "null",
+      "42",
+      '"c2"',
+      "[]",
+      '{"conversationId":"c2"}',
+      '{"conversationId":"","threadId":"t"}',
+      '{"conversationId":1,"threadId":"t"}',
+    ]) {
+      storage.data.set(OPEN_BRANCH_KEY, raw);
+      expect(loadOpenBranch(storage)).toBeNull();
+    }
+  });
+
+  it("refused storage loads nothing and saving does not throw", () => {
+    const refuse = () => {
+      throw new DOMException("denied", "SecurityError");
+    };
+    const storage: StorageLike = { getItem: refuse, setItem: refuse, removeItem: refuse };
+    expect(loadOpenBranch(storage)).toBeNull();
+    expect(() => saveOpenBranch({ conversationId: "c1", threadId: "t" }, storage)).not.toThrow();
+    expect(() => saveOpenBranch(null, storage)).not.toThrow();
+    expect(loadOpenBranch(null)).toBeNull();
   });
 });

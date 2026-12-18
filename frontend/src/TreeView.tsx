@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -167,8 +167,14 @@ function handleClass(active: boolean): string {
   return `!h-[5px] !w-[5px] !min-h-0 !min-w-0 !border-0 ${active ? "!bg-accent" : "!bg-muted"}`;
 }
 
+const NO_DRAFTS: ReadonlySet<string> = new Set();
+// Cards read which branches have drafts from here, not from node data, so a
+// change re-renders only the cards: no re-layout, re-measure or re-fit.
+const DraftsContext = createContext<ReadonlySet<string>>(NO_DRAFTS);
+
 function ThreadNode({ id, data }: NodeProps<Node<ThreadNodeData>>) {
-  const hover = [data.forkSnippet, data.sketch].filter(Boolean).join("\n\n");
+  const hasDraft = useContext(DraftsContext).has(id);
+  const hover = [hasDraft ? "Unsent draft" : null, data.forkSnippet, data.sketch].filter(Boolean).join("\n\n");
   return (
     <div
       title={hover || undefined}
@@ -179,6 +185,13 @@ function ThreadNode({ id, data }: NodeProps<Node<ThreadNodeData>>) {
       }`}
     >
       {!data.isCenter && <Handle type="target" position={Position.Top} className={handleClass(data.active)} />}
+      {hasDraft && (
+        <span
+          role="img"
+          aria-label="Unsent draft"
+          className="draft-dot pointer-events-none absolute -left-1 -top-1 h-2.5 w-2.5 rounded-full bg-accent"
+        />
+      )}
       {!data.isCenter && (
         <button
           type="button"
@@ -316,12 +329,17 @@ export function TreeView(props: {
   onDelete: (threadId: string) => void;
   disabled: boolean;
   colorMode: "light" | "dark";
+  /** Branches with an unsent draft. Pass a new set only when membership changes. */
+  draftThreadIds?: ReadonlySet<string>;
 }) {
+  const { draftThreadIds = NO_DRAFTS, ...canvas } = props;
   return (
     <div className={`h-full ${props.disabled ? "pointer-events-none opacity-60" : ""}`}>
-      <ReactFlowProvider>
-        <Canvas {...props} />
-      </ReactFlowProvider>
+      <DraftsContext.Provider value={draftThreadIds}>
+        <ReactFlowProvider>
+          <Canvas {...canvas} />
+        </ReactFlowProvider>
+      </DraftsContext.Provider>
     </div>
   );
 }

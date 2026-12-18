@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "./api";
 import { App } from "./App";
+import { OPEN_BRANCH_KEY } from "./branchState";
 import { docToDraft, type Draft } from "./draft";
 import type { Conversation, Message, Thread, ThreadView, Tree } from "./types";
 
@@ -95,6 +96,8 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
+  // A fresh browser each test: the remembered open branch must not leak between tests.
+  localStorage.clear();
   marked = new Set();
   scrolls = 0;
   Element.prototype.scrollIntoView = () => {
@@ -256,6 +259,8 @@ describe("Per-branch drafts", () => {
   async function reload(first: { unmount: () => void }) {
     first.unmount();
     cleanup();
+    // These tests are about drafts, not where a reload lands: start from the main chat as before.
+    localStorage.removeItem(OPEN_BRANCH_KEY);
     return start();
   }
   /** Clicks a branch in the tree and waits for its messages. */
@@ -660,6 +665,342 @@ describe("Per-branch drafts", () => {
     expect(saved().side).toBeUndefined();
     expect(localStorage.getItem(KEY)).toBeNull();
   });
+
+  describe("tree dots for unsent drafts", () => {
+    /** The tree card showing this title. */
+    function card(title: string): HTMLElement {
+      const label = within(document.querySelector("aside")!).getByText(title);
+      return label.closest<HTMLElement>(".react-flow__node")!;
+    }
+    // jsdom can't measure cards, so React Flow keeps them visibility:hidden and
+    // they get no computed name: find img roles, then check the label.
+    function hasDot(title: string): boolean {
+      return within(card(title))
+        .queryAllByRole("img", { hidden: true })
+        .some((el) => el.getAttribute("aria-label") === "Unsent draft");
+    }
+    function clearBox() {
+      act(() => {
+        editor().commands.setContent({ type: "doc", content: [{ type: "paragraph" }] }, { emitUpdate: true });
+      });
+    }
+    async function settled() {
+      await waitFor(() => expect(screen.getByRole("button", { name: /Chats/ }).hasAttribute("disabled")).toBe(false));
+    }
+
+    it("DRAFTS-2 A2 typing in the open branch shows its tree dot and clearing the text hides it", async () => {
+      await start();
+      await open("Side");
+      expect(hasDot("Side")).toBe(false);
+      expect(hasDot("Trip")).toBe(false);
+      type("h");
+      expect(hasDot("Side")).toBe(true);
+      type("ello");
+      expect(hasDot("Side")).toBe(true);
+      expect(hasDot("Trip")).toBe(false);
+      clearBox();
+      expect(hasDot("Side")).toBe(false);
+    });
+
+    it("DRAFTS-2 A3 the tree dot goes after a successful send and stays after a failed one", async () => {
+      mocked.streamMessage.mockImplementationOnce(async (threadId, content, ...rest) => {
+        const onEvent = rest[rest.length - 1] as (event: unknown) => void;
+        onEvent({ event: "user_message", data: msg("sent", threadId, "user", content) });
+      });
+      await start();
+      await open("Side");
+      type("ship it");
+      expect(hasDot("Side")).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(1));
+      await settled();
+      expect(hasDot("Side")).toBe(false);
+
+      mocked.streamMessage.mockImplementationOnce(async (...args) => {
+        const onEvent = args[args.length - 1] as (event: unknown) => void;
+        onEvent({ event: "error", data: { error: "Claude is overloaded" } });
+      });
+      type("try again");
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await screen.findByText(/Claude is overloaded/);
+      await settled();
+      expect(hasDot("Side")).toBe(true);
+    });
+
+    it("DRAFTS-2 A4 after a reload every branch with a saved draft shows its dot, nested side chats included", async () => {
+      useThreads([CENTER, L1, L2, L3]);
+      const first = await start();
+      type("main draft");
+      await open("Level one");
+      type("side draft");
+      await open("Level three");
+      type("deep draft");
+      await reload(first);
+      expect(hasDot("Trip")).toBe(true);
+      expect(hasDot("Level one")).toBe(true);
+      expect(hasDot("Level two")).toBe(false);
+      expect(hasDot("Level three")).toBe(true);
+    });
+
+    it("DRAFTS-2 A6 a draft of only spaces shows no tree dot", async () => {
+      await start();
+      await open("Side");
+      type("    ");
+      expect(hasDot("Side")).toBe(false);
+      type("x");
+      expect(hasDot("Side")).toBe(true);
+    });
+  });
+});
+
+describe("Reopening where I left off", () => {
+  const OTHER: Conversation = { ...CHAT, id: "c2", goal: "Other chat", goal_snippet: "Other chat", side_chat_count: 2 };
+  const O_CENTER: Thread = { ...CENTER, id: "o-center", conversation_id: "c2", title: "Other chat" };
+  const MOONS: Thread = { ...O_CENTER, id: "o-side", parent_thread_id: "o-center", fork_message_id: "ou", title: "Moons" };
+  const CRATERS: Thread = { ...O_CENTER, id: "o-nest", parent_thread_id: "o-side", fork_message_id: "ou", title: "Craters" };
+
+  let otherThreads: Thread[];
+
+  beforeEach(() => {
+    otherThreads = [O_CENTER, MOONS, CRATERS];
+    mocked.listConversations.mockResolvedValue([CHAT, OTHER]);
+    mocked.getTree.mockImplementation(async (id) =>
+      id === "c2"
+        ? ({ conversation_id: "c2", goal: "Other chat", threads: otherThreads } as Tree)
+        : ({ conversation_id: "c1", goal: "Trip", threads: [CENTER, SIDE] } as Tree),
+    );
+    mocked.getMessages.mockImplementation(async (id) => {
+      if (id === "o-center")
+        return {
+          ...serverView(O_CENTER, [msg("ou", "o-center", "user", "hello other")]),
+          ancestry: [{ id: "o-center", title: "Other chat" }],
+        };
+      if (id === "o-side")
+        return {
+          ...serverView(MOONS, [msg("m-moons", "o-side", "assistant", "inside Moons")]),
+          ancestry: [O_CENTER, MOONS].map(({ id: crumb, title }) => ({ id: crumb, title })),
+        };
+      if (id === "o-nest")
+        return {
+          ...serverView(CRATERS, [msg("m-craters", "o-nest", "assistant", "inside Craters")]),
+          ancestry: [O_CENTER, MOONS, CRATERS].map(({ id: crumb, title }) => ({ id: crumb, title })),
+        };
+      if (id === "side") return serverView(SIDE, [msg("a2", "side", "assistant", "side answer")]);
+      return serverView(CENTER, [msg("u1", "center", "user", "question one"), msg("a1", "center", "assistant", "answer one")]);
+    });
+  });
+
+  const box = () => screen.getByRole("textbox", { name: "Message" });
+  const editor = () => (box() as unknown as { editor: Editor }).editor;
+  function type(text: string) {
+    act(() => {
+      editor().commands.insertContent(text);
+    });
+  }
+  const aside = () => document.querySelector("aside")!;
+  async function openInTree(title: string) {
+    fireEvent.click(within(aside()).getByText(title));
+    await screen.findByText(`inside ${title}`);
+  }
+  async function openOtherChat() {
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Other chat/ }));
+    await screen.findByText("hello other");
+  }
+  /** Unmounts and mounts the app again with the same browser storage; returns the new render. */
+  function reload(first: { unmount: () => void }) {
+    first.unmount();
+    cleanup();
+    mocked.getTree.mockClear();
+    mocked.getMessages.mockClear();
+    return render(<App />);
+  }
+  const treeIds = () => mocked.getTree.mock.calls.map(([id]) => id);
+  function expectNoError() {
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(document.body.textContent).not.toMatch(/error|could not|couldn't|not found/i);
+  }
+  function highlighted(title: string) {
+    return within(aside())
+      .getAllByText(title)
+      .some((node) => node.closest(".ring-2") !== null);
+  }
+
+  it("A1 a reload in a nested side chat of the second chat reopens it, highlighted, with its draft", async () => {
+    const first = render(<App />);
+    await screen.findByText("answer one");
+    await openOtherChat();
+    await openInTree("Moons");
+    await openInTree("Craters");
+    type("half a thought about craters");
+
+    reload(first);
+    await screen.findByText("inside Craters");
+    expect(screen.queryByText("answer one")).toBeNull();
+    expect(treeIds()).toEqual(["c2"]);
+    expect(mocked.getMessages.mock.calls.map(([id]) => id)).toEqual(["o-nest"]);
+    await waitFor(() => expect(highlighted("Craters")).toBe(true));
+    expect(highlighted("Moons")).toBe(false);
+    const path = screen.getByRole("navigation");
+    expect([...path.querySelectorAll("li")].map((li) => li.textContent?.replace("›", "").trim())).toEqual([
+      "Other chat",
+      "Moons",
+      "Craters",
+    ]);
+    expect(path.querySelector("[aria-current='page']")?.textContent).toBe("Craters");
+    expect(box().textContent).toBe("half a thought about craters");
+    expectNoError();
+  });
+
+  it("A2 a reload in the second chat's main chat reopens that main chat, not the first chat", async () => {
+    const first = render(<App />);
+    await screen.findByText("answer one");
+    await openOtherChat();
+
+    reload(first);
+    await screen.findByText("hello other");
+    expect(screen.queryByText("answer one")).toBeNull();
+    expect(treeIds()).toEqual(["c2"]);
+    await waitFor(() => expect(highlighted("Other chat")).toBe(true));
+    expectNoError();
+  });
+
+  it("A3 a remembered chat that no longer exists opens the first chat at its main chat with no error", async () => {
+    const first = render(<App />);
+    await screen.findByText("answer one");
+    await openOtherChat();
+    await openInTree("Moons");
+
+    // The chat was deleted elsewhere before the reload.
+    mocked.listConversations.mockResolvedValue([CHAT]);
+    reload(first);
+    await screen.findByText("answer one");
+    expect(treeIds()).toEqual(["c1"]);
+    expect(screen.queryByText("inside Moons")).toBeNull();
+    expectNoError();
+  });
+
+  it("A6 deleting a side chat directly under the main chat and reloading reopens the main chat", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    mocked.deleteThread.mockResolvedValue(undefined as never);
+    const first = render(<App />);
+    await screen.findByText("answer one");
+    await openOtherChat();
+    await openInTree("Moons");
+
+    otherThreads = [O_CENTER];
+    fireEvent.click(document.querySelector('button[aria-label="Delete Moons"]')!);
+    await screen.findByText("hello other");
+    confirm.mockRestore();
+
+    reload(first);
+    await screen.findByText("hello other");
+    expect(screen.queryByText("answer one")).toBeNull();
+    expect(treeIds()).toEqual(["c2"]);
+    expectNoError();
+  });
+
+  it("A4 a side chat deleted in another tab opens its chat's main chat on reload with no error", async () => {
+    const first = render(<App />);
+    await screen.findByText("answer one");
+    await openOtherChat();
+    await openInTree("Moons");
+    await openInTree("Craters");
+
+    // Another tab deleted the side chat; this page still remembers it.
+    otherThreads = [O_CENTER];
+    reload(first);
+    await screen.findByText("hello other");
+    expect(screen.queryByText("answer one")).toBeNull();
+    expect(screen.queryByText("inside Craters")).toBeNull();
+    expect(treeIds()).toEqual(["c2"]);
+    await waitFor(() => expect(highlighted("Other chat")).toBe(true));
+    const path = screen.getByRole("navigation");
+    expect([...path.querySelectorAll("li")].map((li) => li.textContent?.replace("›", "").trim())).toEqual([
+      "Other chat",
+    ]);
+    expectNoError();
+  });
+
+  it("A6 deleting the open side chat and reloading reopens the parent side chat the app moved to, with no error", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    mocked.deleteThread.mockResolvedValue(undefined as never);
+    const first = render(<App />);
+    await screen.findByText("answer one");
+    await openOtherChat();
+    await openInTree("Moons");
+    await openInTree("Craters");
+
+    otherThreads = [O_CENTER, MOONS];
+    fireEvent.click(document.querySelector('button[aria-label="Delete Craters"]')!);
+    await screen.findByText("inside Moons");
+    confirm.mockRestore();
+
+    reload(first);
+    await screen.findByText("inside Moons");
+    expect(screen.queryByText("answer one")).toBeNull();
+    expect(treeIds()).toEqual(["c2"]);
+    await waitFor(() => expect(highlighted("Moons")).toBe(true));
+    const path = screen.getByRole("navigation");
+    expect([...path.querySelectorAll("li")].map((li) => li.textContent?.replace("›", "").trim())).toEqual([
+      "Other chat",
+      "Moons",
+    ]);
+    expect(path.querySelector("[aria-current='page']")?.textContent).toBe("Moons");
+    expectNoError();
+  });
+
+  it("A5 when the browser refuses storage a reload opens the first chat with no error", async () => {
+    const working = globalThis.localStorage;
+    const refuse = () => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+    // The browser refuses to store anything (reads find nothing saved), as in the drafts test A11.
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: refuse, removeItem: refuse, clear: refuse });
+    try {
+      const first = render(<App />);
+      await screen.findByText("answer one");
+      await openOtherChat();
+      await openInTree("Moons");
+
+      reload(first);
+      await screen.findByText("answer one");
+      expect(treeIds()).toEqual(["c1"]);
+      expectNoError();
+    } finally {
+      vi.stubGlobal("localStorage", working);
+    }
+  });
+
+  it("malformed saved data opens the first chat with no error", async () => {
+    localStorage.setItem(OPEN_BRANCH_KEY, "{oops");
+    render(<App />);
+    await screen.findByText("answer one");
+    expect(treeIds()).toEqual(["c1"]);
+    expectNoError();
+  });
+
+  it("with no chats the welcome screen shows, even with a remembered place", async () => {
+    localStorage.setItem(OPEN_BRANCH_KEY, JSON.stringify({ v: 1, conversationId: "c2", threadId: "o-side" }));
+    mocked.listConversations.mockResolvedValue([]);
+    render(<App />);
+    await screen.findByRole("button", { name: "New conversation" });
+    expect(mocked.getTree).not.toHaveBeenCalled();
+  });
+
+  it("deleting the last chat forgets the remembered place", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    mocked.deleteConversation.mockResolvedValue(undefined as never);
+    mocked.listConversations.mockResolvedValue([CHAT]);
+    render(<App />);
+    await screen.findByText("answer one");
+    expect(localStorage.getItem(OPEN_BRANCH_KEY)).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Trip" }));
+    await screen.findByRole("button", { name: "New conversation" });
+    expect(localStorage.getItem(OPEN_BRANCH_KEY)).toBeNull();
+    confirm.mockRestore();
+  });
 });
 
 describe("Per-branch reading place", () => {
@@ -774,9 +1115,10 @@ describe("Per-branch reading place", () => {
     while (restore.length) restore.pop()!();
   });
 
-  async function start() {
+  /** Renders the app and waits for the branch it opens (after a reload, the one left open). */
+  async function start(first = "start of Trip") {
     const result = render(<App />);
-    await screen.findByText("start of Trip");
+    await screen.findByText(first);
     return result;
   }
   /** A user scrolling the message list (wheel first, like a real one). */
@@ -854,7 +1196,10 @@ describe("Per-branch reading place", () => {
     pageHide();
     first.unmount();
     cleanup();
-    await start();
+    // The reload reopens the branch that was open, at its saved place.
+    await start("start of Level two");
+    expect(list().scrollTop).toBe(430);
+    await open("Trip");
     expect(list().scrollTop).toBe(maxTop());
     await open("Level two");
     expect(list().scrollTop).toBe(430);
@@ -1078,7 +1423,7 @@ describe("Per-branch reading place", () => {
     expect(list().scrollTop).toBe(maxTop());
     cleanup();
     localStorage.setItem(KEY, "{not json");
-    await start();
+    await start("start of Side");
     expect(list().scrollTop).toBe(maxTop());
     expect(screen.queryByRole("alert")).toBeNull();
   });

@@ -88,6 +88,41 @@ function parseRecord(raw: string | null): ConversationRecord {
   return out;
 }
 
+/** Where the user was last: the open conversation and branch, so a reload reopens it. */
+export const OPEN_BRANCH_KEY = "tangents-open-branch";
+
+export type OpenBranch = { conversationId: string; threadId: string };
+
+/** The remembered place, or null when nothing (valid) is saved or storage is refused. */
+export function loadOpenBranch(storage: StorageLike | null = defaultStorage()): OpenBranch | null {
+  try {
+    const raw = storage?.getItem(OPEN_BRANCH_KEY);
+    if (!raw) return null;
+    const data: unknown = JSON.parse(raw);
+    if (typeof data !== "object" || data === null) return null;
+    const { conversationId, threadId } = data as { conversationId?: unknown; threadId?: unknown };
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    if (typeof threadId !== "string" || !threadId) return null;
+    return { conversationId, threadId };
+  } catch {
+    return null;
+  }
+}
+
+/** Remembers the open place; null forgets it. Never throws. */
+export function saveOpenBranch(place: OpenBranch | null, storage: StorageLike | null = defaultStorage()): void {
+  try {
+    if (place) {
+      storage?.setItem(
+        OPEN_BRANCH_KEY,
+        JSON.stringify({ v: VERSION, conversationId: place.conversationId, threadId: place.threadId }),
+      );
+    } else storage?.removeItem(OPEN_BRANCH_KEY);
+  } catch {
+    /* storage refused: a reload opens the first chat, as before */
+  }
+}
+
 export function createBranchState(storage: StorageLike | null = defaultStorage()): BranchState {
   const cache = new Map<string, ConversationRecord>();
   const dirty = new Set<string>();

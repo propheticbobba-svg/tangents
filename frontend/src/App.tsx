@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
 import {
   createConversation,
   createThread,
@@ -18,7 +18,7 @@ import {
 import { ChatPane } from "./ChatPane";
 import { ChatsMenu, UNTITLED_CHAT, sortChats } from "./ChatsMenu";
 import { appendDictation, emptyDraft, isDraftEmpty, serializeDraft, textDraft, type Draft, type SpokenPart } from "./draft";
-import { createBranchState } from "./branchState";
+import { createBranchState, loadOpenBranch, saveOpenBranch } from "./branchState";
 import { DocumentsPanel } from "./DocumentsPanel";
 import { MicButton, type DictationPhase } from "./MicButton";
 import { ResizeHandle } from "./ResizeHandle";
@@ -123,6 +123,8 @@ export function App() {
     set: branchState.setScroll,
     flush: branchState.flush,
   }));
+  // Bumped when the draft store changes, so the tree's draft dots follow it.
+  const [, bumpDrafts] = useReducer((n: number) => n + 1, 0);
   // Bumped by every navigation; a load that finishes after a newer one started is dropped.
   const navSeq = useRef(0);
   // The branch where the main mic started listening; its words go there.
@@ -141,6 +143,7 @@ export function App() {
   /** Saves a branch's draft and shows it if that branch is in the box. */
   function putDraft(conv: string, thread: string, draft: Draft) {
     branchState.setDraft(conv, thread, draft);
+    bumpDrafts();
     const current = shownRef.current;
     if (current && current.conv === conv && current.thread === thread) {
       const next = { ...current, draft };
@@ -279,13 +282,24 @@ export function App() {
     listConversations()
       .then(async (list) => {
         setConversations(list);
-        if (list[0]) await openConversation(list[0].id);
+        // Reopen where the user left off; a gone chat falls back to the first one,
+        // a gone branch to that chat's main chat (inside openConversation).
+        const saved = loadOpenBranch();
+        if (saved && list.some((item) => item.id === saved.conversationId)) {
+          await openConversation(saved.conversationId, saved.threadId);
+        } else if (list[0]) await openConversation(list[0].id);
       })
       .catch((err: unknown) => {
         setError(err instanceof Error ? err.message : "Could not reach the server");
       })
       .finally(() => setBooting(false));
   }, []);
+
+  // Remember the open chat and branch so a reload comes back here. Never writes
+  // "nothing", so the first render can't forget the place before boot reads it.
+  useEffect(() => {
+    if (conversationId && threadId) saveOpenBranch({ conversationId, threadId });
+  }, [conversationId, threadId]);
 
   async function refreshLists(id: string) {
     const [nextTree, list] = await Promise.all([getTree(id), listConversations()]);
@@ -326,6 +340,7 @@ export function App() {
         await openConversation(next.id);
       } else {
         navSeq.current += 1;
+        saveOpenBranch(null);
         shownRef.current = null;
         setShown(null);
         setConversationId(null);
@@ -358,6 +373,7 @@ export function App() {
       await deleteThread(id);
       branchState.removeThreads(conversationId, subtree);
       branchState.flush();
+      bumpDrafts();
       if (threadId !== null && subtree.has(threadId)) {
         setStreaming(null);
         const seq = ++navSeq.current;
@@ -416,6 +432,20 @@ export function App() {
     }
   }
 
+  // Branches of the open conversation with an unsent draft. The key changes only
+  // when membership does, so typing doesn't hand the tree a new set each keystroke.
+  const draftKey = (() => {
+    if (!conversationId || !tree) return "";
+    const ids = new Set(branchState.draftThreads(conversationId));
+    if (shown && shown.conv === conversationId && !isDraftEmpty(shown.draft)) ids.add(shown.thread);
+    return tree.threads
+      .map((thread) => thread.id)
+      .filter((id) => ids.has(id))
+      .sort()
+      .join("\n");
+  })();
+  const draftThreadIds = useMemo(() => new Set(draftKey ? draftKey.split("\n") : []), [draftKey]);
+
   async function send(targetConversationId: string, targetThreadId: string, content: string, restore?: Draft) {
     setMenuOpen(false);
     setSending(true);
@@ -431,6 +461,7 @@ export function App() {
       if (!restore) return;
       branchState.clearDraft(targetConversationId, targetThreadId);
       branchState.flush();
+      bumpDrafts();
     };
     // A failed send gives the branch it came from its draft back, formulas included.
     const giveBack = () => {
@@ -835,6 +866,7 @@ export function App() {
                 onDelete={(id) => void removeThread(id)}
                 disabled={sending}
                 colorMode={resolved}
+                draftThreadIds={draftThreadIds}
               />
             </div>
           </aside>

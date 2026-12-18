@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { TreeView } from "./TreeView";
@@ -113,5 +113,83 @@ describe("TreeView delete", () => {
     const card = document.querySelector('[title]');
     expect(card?.getAttribute("title")).toContain("forked here");
     expect(card?.getAttribute("title")).toContain("Looking at proofs.");
+  });
+});
+
+describe("TreeView unsent-draft dot", () => {
+  const nested = [
+    thread({ id: "center", title: "Center" }),
+    thread({ id: "side", parent_thread_id: "center", title: "Rust lifetimes", created_at: "2026-01-01T00:01:00Z" }),
+    thread({ id: "deep", parent_thread_id: "side", title: "Borrowing", created_at: "2026-01-01T00:02:00Z" }),
+  ];
+  const nodeOf = (id: string) => document.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`)!;
+  // jsdom has no layout, so React Flow keeps unmeasured cards visibility:hidden,
+  // and hidden elements get no computed name: find img roles, then check the label.
+  const dotsIn = (root: HTMLElement) =>
+    within(root)
+      .queryAllByRole("img", { hidden: true })
+      .filter((el) => el.getAttribute("aria-label") === "Unsent draft");
+  const dotIn = (id: string) => dotsIn(nodeOf(id))[0] ?? null;
+
+  function view(props: Partial<ComponentProps<typeof TreeView>>) {
+    return (
+      <div style={{ width: 800, height: 600 }}>
+        <TreeView
+          threads={nested}
+          activeThreadId="center"
+          onSelect={vi.fn()}
+          onDelete={vi.fn()}
+          disabled={false}
+          colorMode="light"
+          {...props}
+        />
+      </div>
+    );
+  }
+
+  it("A1 shows an 'Unsent draft' dot only on branches with a draft", () => {
+    render(view({ draftThreadIds: new Set(["center", "deep"]) }));
+
+    expect(dotsIn(document.body)).toHaveLength(2);
+    expect(dotIn("center")).not.toBeNull();
+    expect(dotIn("deep")).not.toBeNull();
+    expect(dotIn("side")).toBeNull();
+    expect(nodeOf("deep").querySelector("[title]")?.getAttribute("title")).toContain("Unsent draft");
+    expect(nodeOf("side").querySelector("[title]")).toBeNull();
+  });
+
+  it("A1 shows no dot when no branch has a draft", () => {
+    render(view({}));
+    expect(dotsIn(document.body)).toHaveLength(0);
+  });
+
+  it("A5 the dot leaves each card's width and position unchanged and Delete still clickable", () => {
+    const onDelete = vi.fn();
+    const onSelect = vi.fn();
+    const { rerender } = render(view({ onDelete, onSelect, draftThreadIds: new Set() }));
+    const snapshot = () =>
+      ["center", "side", "deep"].map((id) => {
+        const node = nodeOf(id);
+        return { node, width: node.style.width, transform: node.style.transform };
+      });
+    const before = snapshot();
+
+    rerender(view({ onDelete, onSelect, draftThreadIds: new Set(["side", "deep"]) }));
+    const after = snapshot();
+
+    expect(dotIn("side")).not.toBeNull();
+    for (const [index, entry] of after.entries()) {
+      expect(entry.node).toBe(before[index]!.node);
+      expect(entry.width).toBe(before[index]!.width);
+      expect(entry.transform).toBe(before[index]!.transform);
+    }
+    const dot = dotIn("side")!;
+    expect(dot.className).toContain("absolute");
+    expect(dot.className).toContain("pointer-events-none");
+    expect(dot.className).toContain("-left-1");
+
+    fireEvent.click(deleteButton("Rust lifetimes")!);
+    expect(onDelete).toHaveBeenCalledWith("side");
+    expect(onSelect).not.toHaveBeenCalled();
   });
 });
