@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Breadcrumb } from "./Breadcrumb";
+import type { ScrollSpot } from "./branchState";
 import { Composer } from "./Composer";
 import type { Draft } from "./draft";
 import type { DictationPhase } from "./MicButton";
@@ -13,6 +14,19 @@ export function forkPreview(text: string): string {
   const prose = text.split("```")[0] ?? text;
   return outsideMath(prose, (part) => part.replace(/[*_`>#]/g, "")).replace(/\s+/g, " ").trim();
 }
+
+/** Remembers where each branch's message list was scrolled. */
+export type ScrollMemory = {
+  get(conversationId: string, threadId: string): ScrollSpot | null;
+  set(conversationId: string, threadId: string, spot: ScrollSpot | null): void;
+  /** Writes recorded places to storage now (the page is going away). */
+  flush?(): void;
+};
+
+/** Within this many pixels of the end counts as "at the latest message". */
+const BOTTOM_SLACK = 4;
+const SCROLL_SAVE_MS = 150;
+const SETTLE_MS = 2000;
 
 type Selection = {
   messageId: string;
@@ -45,7 +59,9 @@ export function ChatPane({
   onContinue,
   onToggleBookmark,
   jump = null,
+  scrollMemory,
 }: {
+  scrollMemory?: ScrollMemory;
   onToggleBookmark?: (messageId: string, bookmarked: boolean) => void;
   jump?: { messageId: string; nonce: number } | null;
   view: ThreadView | null;
@@ -72,6 +88,7 @@ export function ChatPane({
   onContinue: () => void;
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
   const [selection, setSelection] = useState<Selection | null>(null);
   const sideNode = view !== null && view.thread.parent_thread_id !== null;
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -79,10 +96,104 @@ export function ChatPane({
   const [jumpNote, setJumpNote] = useState<string | null>(null);
   const jumpPending = jump !== null && handledJump.current !== jump.nonce;
 
-  useEffect(() => {
+  const memory = useRef(scrollMemory);
+  memory.current = scrollMemory;
+  const viewKey = view ? `${view.thread.conversation_id}\n${view.thread.id}` : null;
+  // The branch whose messages are on screen and already placed; only its place is ever recorded.
+  const placed = useRef<{ key: string; conv: string; thread: string } | null>(null);
+  // After a restore, late-rendering content (formulas, code, charts) can move the anchor:
+  // re-apply it until the user takes over or the window runs out.
+  const settling = useRef<{ spot: ScrollSpot; until: number } | null>(null);
+  const throttle = useRef<{ last: number; timer: number | null }>({ last: 0, timer: null });
+
+  function capture() {
+    const list = scrollRef.current;
+    const at = placed.current;
+    if (!list || !at || settling.current || !memory.current) return;
+    if (list.scrollHeight - list.scrollTop - list.clientHeight < BOTTOM_SLACK) {
+      memory.current.set(at.conv, at.thread, null);
+      return;
+    }
+    const top = list.getBoundingClientRect().top;
+    const anchor = Array.from(list.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+      (el) => el.getBoundingClientRect().bottom > top,
+    );
+    if (!anchor?.dataset.messageId) return;
+    memory.current.set(at.conv, at.thread, {
+      id: anchor.dataset.messageId,
+      offset: Math.round(top - anchor.getBoundingClientRect().top),
+      top: Math.round(list.scrollTop),
+    });
+  }
+
+  function applySpot(spot: ScrollSpot) {
+    const list = scrollRef.current;
+    if (!list) return;
+    const anchor = Array.from(list.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+      (el) => el.dataset.messageId === spot.id,
+    );
+    if (!anchor) {
+      list.scrollTop = spot.top;
+      return;
+    }
+    const delta = anchor.getBoundingClientRect().top - list.getBoundingClientRect().top + spot.offset;
+    if (Math.abs(delta) >= 1) list.scrollTop = list.scrollTop + delta;
+  }
+
+  function endSettling() {
+    settling.current = null;
+  }
+
+  function onListScroll() {
+    if (settling.current) {
+      if (Date.now() < settling.current.until) return;
+      settling.current = null;
+    }
+    const state = throttle.current;
+    const now = Date.now();
+    const key = placed.current?.key;
+    if (now - state.last >= SCROLL_SAVE_MS) {
+      state.last = now;
+      capture();
+      return;
+    }
+    if (state.timer !== null) return;
+    state.timer = window.setTimeout(() => {
+      state.timer = null;
+      state.last = Date.now();
+      if (placed.current?.key === key) capture();
+    }, SCROLL_SAVE_MS - (now - state.last));
+  }
+
+  useLayoutEffect(() => {
+    if (!viewKey || !view) {
+      placed.current = null;
+      return;
+    }
+    if (placed.current?.key !== viewKey) {
+      // A different branch's messages just rendered: put it back where it was left.
+      placed.current = { key: viewKey, conv: view.thread.conversation_id, thread: view.thread.id };
+      settling.current = null;
+      if (throttle.current.timer !== null) {
+        window.clearTimeout(throttle.current.timer);
+        throttle.current.timer = null;
+      }
+      if (jumpPending) return;
+      const spot = memory.current?.get(view.thread.conversation_id, view.thread.id) ?? null;
+      if (spot) {
+        applySpot(spot);
+        settling.current = { spot, until: Date.now() + SETTLE_MS };
+        return;
+      }
+      bottomRef.current?.scrollIntoView({ block: "end" });
+      return;
+    }
     if (jumpPending) return;
+    // Same branch, new message or more of the reply: follow the latest, as always.
+    settling.current = null;
     bottomRef.current?.scrollIntoView({ block: "end" });
   }, [
+    viewKey,
     view?.messages.length,
     streaming?.text,
     streaming?.summaries.length,
@@ -91,8 +202,58 @@ export function ChatPane({
   ]);
 
   useEffect(() => {
+    const column = columnRef.current;
+    if (!column || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const current = settling.current;
+      if (!current) return;
+      if (Date.now() >= current.until) {
+        settling.current = null;
+        return;
+      }
+      applySpot(current.spot);
+    });
+    observer.observe(column);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    // Every way of leaving a branch starts with a press or a key: record the place first.
+    function beforeLeaving() {
+      endSettling();
+      capture();
+    }
+    function onHide() {
+      if (document.visibilityState !== "hidden") return;
+      capture();
+      memory.current?.flush?.();
+    }
+    function onPageHide() {
+      capture();
+      memory.current?.flush?.();
+    }
+    const list = scrollRef.current;
+    document.addEventListener("pointerdown", beforeLeaving, true);
+    document.addEventListener("keydown", beforeLeaving, true);
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", onPageHide);
+    list?.addEventListener("wheel", endSettling, { passive: true });
+    list?.addEventListener("touchstart", endSettling, { passive: true });
+    return () => {
+      document.removeEventListener("pointerdown", beforeLeaving, true);
+      document.removeEventListener("keydown", beforeLeaving, true);
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", onPageHide);
+      list?.removeEventListener("wheel", endSettling);
+      list?.removeEventListener("touchstart", endSettling);
+      if (throttle.current.timer !== null) window.clearTimeout(throttle.current.timer);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!jump || !view || handledJump.current === jump.nonce) return;
     handledJump.current = jump.nonce;
+    endSettling();
     const target = Array.from(
       scrollRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [],
     ).find((el) => el.dataset.messageId === jump.messageId);
@@ -155,13 +316,19 @@ export function ChatPane({
           )}
         </div>
       </div>
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto" onMouseUp={captureSelection}>
+      <div
+        ref={scrollRef}
+        data-scroll-list=""
+        className="min-h-0 flex-1 overflow-y-auto"
+        onMouseUp={captureSelection}
+        onScroll={onListScroll}
+      >
         {jumpNote && (
           <p className="mx-auto w-full max-w-3xl px-4 pt-4 text-sm text-muted sm:px-8" role="status">
             {jumpNote}
           </p>
         )}
-       <div className="mx-auto w-full max-w-3xl px-4 py-10 sm:px-8">
+       <div ref={columnRef} className="mx-auto w-full max-w-3xl px-4 py-10 sm:px-8">
         {view?.forked_from && (
           <blockquote className="mb-10 rounded-2xl border-l-2 border-accent bg-user px-4 py-3 text-sm text-muted">
             <div className="label">Forked from</div>

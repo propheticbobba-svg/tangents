@@ -1003,6 +1003,432 @@ describe("Reopening where I left off", () => {
   });
 });
 
+describe("Per-branch reading place", () => {
+  const KEY = "tangents-branch-state:c1";
+  const ROW = 100;
+  const VIEWPORT = 300;
+  const OTHER: Conversation = { ...CHAT, id: "c2", goal: "Other chat", goal_snippet: "Other chat", side_chat_count: 0 };
+  const OTHER_CENTER: Thread = { ...CENTER, id: "o-center", conversation_id: "c2", title: "Other chat" };
+  const B: Thread = { ...CENTER, id: "b", parent_thread_id: "center", fork_message_id: "center-m1", title: "Beta" };
+  const C: Thread = { ...CENTER, id: "c", parent_thread_id: "center", fork_message_id: "center-m1", title: "Gamma" };
+  const L1: Thread = { ...CENTER, id: "l1", parent_thread_id: "center", fork_message_id: "center-m1", title: "Level one" };
+  const L2: Thread = { ...CENTER, id: "l2", parent_thread_id: "l1", fork_message_id: "center-m1", title: "Level two" };
+  const L3: Thread = { ...CENTER, id: "l3", parent_thread_id: "l2", fork_message_id: "center-m1", title: "Level three" };
+
+  let threads: Thread[];
+  let counts: Record<string, number>;
+  /** What scrollIntoView was last called on: "bottom" or a message id. */
+  let intoView: string[];
+  const restore: (() => void)[] = [];
+
+  function longChat(thread: Thread, count = 10): Message[] {
+    return Array.from({ length: count }, (_, i) =>
+      msg(`${thread.id}-m${i}`, thread.id, i % 2 ? "assistant" : "user", i === 0 ? `start of ${thread.title}` : `${thread.title} line ${i}`),
+    );
+  }
+
+  function useThreads(list: Thread[]) {
+    threads = list;
+    mocked.getTree.mockImplementation(async (id) =>
+      id === "c2"
+        ? ({ conversation_id: "c2", goal: "Other chat", threads: [OTHER_CENTER] } as Tree)
+        : ({ conversation_id: "c1", goal: "Trip", threads } as Tree),
+    );
+    mocked.getMessages.mockImplementation(async (id) => {
+      if (id === "o-center") return serverView(OTHER_CENTER, longChat(OTHER_CENTER));
+      const thread = threads.find((t) => t.id === id) ?? CENTER;
+      return serverView(thread, longChat(thread, counts[id] ?? 10));
+    });
+  }
+
+  const list = () => document.querySelector<HTMLElement>("[data-scroll-list]")!;
+  const rows = (el: Element) => Array.from(el.querySelectorAll("[data-message-id]"));
+  const maxTop = () => Math.max(0, rows(list()).length * ROW - VIEWPORT);
+
+  /** jsdom has no layout: every message is ROW px tall inside a VIEWPORT px list. */
+  function installLayout() {
+    const scrollTops = new WeakMap<Element, number>();
+    const isList = (el: Element) => el.hasAttribute("data-scroll-list");
+    function define<K extends keyof HTMLElement>(name: K, descriptor: PropertyDescriptor) {
+      const previous = Object.getOwnPropertyDescriptor(HTMLElement.prototype, name);
+      Object.defineProperty(HTMLElement.prototype, name, { configurable: true, ...descriptor });
+      restore.push(() => {
+        if (previous) Object.defineProperty(HTMLElement.prototype, name, previous);
+        else delete (HTMLElement.prototype as unknown as Record<string, unknown>)[name];
+      });
+    }
+    define("scrollTop", {
+      get(this: HTMLElement) {
+        return scrollTops.get(this) ?? 0;
+      },
+      set(this: HTMLElement, value: number) {
+        const max = isList(this) ? Math.max(0, rows(this).length * ROW - VIEWPORT) : 0;
+        scrollTops.set(this, Math.min(max, Math.max(0, value)));
+      },
+    });
+    define("clientHeight", {
+      get(this: HTMLElement) {
+        return isList(this) ? VIEWPORT : 0;
+      },
+    });
+    define("scrollHeight", {
+      get(this: HTMLElement) {
+        return isList(this) ? Math.max(VIEWPORT, rows(this).length * ROW) : 0;
+      },
+    });
+    const rect = (top: number, height: number) =>
+      ({ top, bottom: top + height, left: 0, right: 0, width: 0, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+    define("getBoundingClientRect", {
+      value(this: HTMLElement) {
+        if (isList(this)) return rect(0, VIEWPORT);
+        const owner = this.closest("[data-scroll-list]") as HTMLElement | null;
+        if (owner && this.hasAttribute("data-message-id")) {
+          return rect(rows(owner).indexOf(this) * ROW - owner.scrollTop, ROW);
+        }
+        return rect(0, 0);
+      },
+    });
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolls += 1;
+      const owner = this.closest("[data-scroll-list]") as HTMLElement | null;
+      if (!owner) return;
+      const id = this.getAttribute("data-message-id");
+      if (id) {
+        owner.scrollTop = rows(owner).indexOf(this) * ROW - ROW;
+        intoView.push(id);
+      } else {
+        owner.scrollTop = rows(owner).length * ROW;
+        intoView.push("bottom");
+      }
+    };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    counts = {};
+    intoView = [];
+    installLayout();
+    useThreads([CENTER, SIDE]);
+  });
+
+  afterEach(() => {
+    while (restore.length) restore.pop()!();
+  });
+
+  /** Renders the app and waits for the branch it opens (after a reload, the one left open). */
+  async function start(first = "start of Trip") {
+    const result = render(<App />);
+    await screen.findByText(first);
+    return result;
+  }
+  /** A user scrolling the message list (wheel first, like a real one). */
+  function userScroll(top: number) {
+    fireEvent.wheel(list());
+    list().scrollTop = top;
+    fireEvent.scroll(list());
+  }
+  /** Presses a branch in the tree and waits for its messages. */
+  async function open(title: string, wait = true) {
+    const item = within(document.querySelector("aside")!).getByText(title);
+    fireEvent.pointerDown(item);
+    fireEvent.click(item);
+    if (wait) await screen.findByText(`start of ${title}`);
+  }
+  function pageHide() {
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+    });
+  }
+  type Spot = { id: string; offset: number; top: number };
+  function savedSpots(key = KEY): Record<string, Spot> {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as { threads: Record<string, { scroll?: Spot }> };
+    return Object.fromEntries(
+      Object.entries(parsed.threads)
+        .filter(([, value]) => value.scroll)
+        .map(([id, value]) => [id, value.scroll!]),
+    );
+  }
+  function seed(key: string, spots: Record<string, Spot>) {
+    const threadsRecord = Object.fromEntries(Object.entries(spots).map(([id, scroll]) => [id, { scroll }]));
+    localStorage.setItem(key, JSON.stringify({ v: 1, threads: threadsRecord }));
+  }
+
+  it("S-A1 an earlier place in a branch comes back after visiting another branch", async () => {
+    await start();
+    expect(list().scrollTop).toBe(maxTop());
+    userScroll(250);
+    await open("Side");
+    expect(list().scrollTop).toBe(maxTop());
+    intoView = [];
+    await open("Trip");
+    expect(list().scrollTop).toBe(250);
+    // Restored straight to the place: the bottom was never scrolled into view on the way.
+    expect(intoView).toEqual([]);
+  });
+
+  it("S-A2 main chat, side chat and nested side chat each reopen at their own place", async () => {
+    useThreads([CENTER, L1, L2]);
+    await start();
+    userScroll(120);
+    await open("Level one");
+    userScroll(340);
+    await open("Level two");
+    userScroll(510);
+    for (const [title, top] of [
+      ["Trip", 120],
+      ["Level two", 510],
+      ["Level one", 340],
+      ["Level two", 510],
+      ["Trip", 120],
+    ] as const) {
+      await open(title);
+      expect(list().scrollTop).toBe(top);
+    }
+  });
+
+  it("S-A3 a scrolled place survives a reload and comes back when the branch is opened", async () => {
+    useThreads([CENTER, L1, L2]);
+    const first = await start();
+    await open("Level two");
+    userScroll(430);
+    pageHide();
+    first.unmount();
+    cleanup();
+    // The reload reopens the branch that was open, at its saved place.
+    await start("start of Level two");
+    expect(list().scrollTop).toBe(430);
+    await open("Trip");
+    expect(list().scrollTop).toBe(maxTop());
+    await open("Level two");
+    expect(list().scrollTop).toBe(430);
+    expect(savedSpots().l2).toEqual({ id: "l2-m4", offset: 30, top: 430 });
+  });
+
+  it("S-A4 a never-scrolled branch and one left at the bottom open at the latest message", async () => {
+    await start();
+    await open("Side");
+    expect(list().scrollTop).toBe(maxTop());
+    expect(intoView.at(-1)).toBe("bottom");
+
+    userScroll(200);
+    pageHide();
+    expect(savedSpots().side).toBeTruthy();
+    userScroll(maxTop());
+    await open("Trip");
+    pageHide();
+    expect(savedSpots().side).toBeUndefined();
+    counts.side = 14; // new messages arrived while away
+    await open("Side");
+    expect(rows(list())).toHaveLength(14);
+    expect(list().scrollTop).toBe(maxTop());
+    expect(intoView.at(-1)).toBe("bottom");
+  });
+
+  it("S-A5 sending from a restored place follows the new message and the reply", async () => {
+    let emit: (event: unknown) => void = () => undefined;
+    let finish: () => void = () => undefined;
+    mocked.streamMessage.mockImplementation(async (...args) => {
+      emit = args[args.length - 1] as (event: unknown) => void;
+      await new Promise<void>((resolve) => (finish = resolve));
+    });
+    await start();
+    await open("Side");
+    userScroll(100);
+    await open("Trip");
+    await open("Side");
+    expect(list().scrollTop).toBe(100);
+
+    const editor = (screen.getByRole("textbox", { name: "Message" }) as unknown as { editor: Editor }).editor;
+    act(() => {
+      editor.commands.insertContent("one more question");
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+    await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalled());
+    intoView = [];
+    act(() => emit({ event: "user_message", data: msg("sent", "side", "user", "one more question") }));
+    expect(intoView.at(-1)).toBe("bottom");
+    expect(list().scrollTop).toBe(maxTop());
+
+    intoView = [];
+    act(() => emit({ event: "delta", data: { text: "Here is the reply" } }));
+    await screen.findByText(/Here is the reply/);
+    expect(intoView.at(-1)).toBe("bottom");
+    act(() => emit({ event: "delta", data: { text: " and more of it" } }));
+    expect(intoView.filter((x) => x === "bottom").length).toBeGreaterThanOrEqual(2);
+    await act(async () => finish());
+    await waitFor(() => expect(screen.getByRole("button", { name: /Chats/ }).hasAttribute("disabled")).toBe(false));
+  });
+
+  it("S-A6 a search result and a bookmark land on their message despite a saved place", async () => {
+    mocked.listConversations.mockResolvedValue([CHAT, OTHER]);
+    seed(KEY, { center: { id: "center-m1", offset: 0, top: 100 }, side: { id: "side-m2", offset: 0, top: 200 } });
+    mocked.searchMessages.mockResolvedValue({
+      query: "needle",
+      truncated: false,
+      chats: [{ conversation_id: "c1", conversation_name: "Trip", total: 1, latest_at: CHAT.created_at }],
+      results: [
+        {
+          conversation_id: "c1",
+          conversation_name: "Trip",
+          thread_id: "center",
+          thread_title: "Trip",
+          is_side_node: false,
+          message_id: "center-m7",
+          role: "assistant",
+          created_at: CHAT.created_at,
+          snippet: "a found line",
+        },
+      ],
+    });
+    mocked.listBookmarks.mockResolvedValue([
+      {
+        message_id: "side-m6",
+        thread_id: "side",
+        thread_title: "Side",
+        is_side_node: true,
+        role: "user",
+        snippet: "bookmarked line",
+        created_at: CHAT.created_at,
+      },
+    ]);
+    await start();
+    expect(list().scrollTop).toBe(100);
+
+    // Search result from another chat back into this one.
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Other chat/ }));
+    await screen.findByText("start of Other chat");
+    fireEvent.click(screen.getByRole("button", { name: "Search" }));
+    const input = screen.getByRole("searchbox", { name: "Search all chats" });
+    fireEvent.change(input, { target: { value: "needle" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.click(await screen.findByText("a found line"));
+    await screen.findByText("start of Trip");
+    const found = document.querySelector('[data-message-id="center-m7"]')!;
+    await waitFor(() => expect(found.classList.contains("jump-highlight")).toBe(true));
+    expect(intoView.at(-1)).toBe("center-m7");
+    expect(list().scrollTop).toBe(600);
+
+    // Bookmark in a side chat that has its own saved place.
+    fireEvent.click(screen.getByRole("button", { name: "Bookmarks" }));
+    fireEvent.click(await screen.findByText("bookmarked line"));
+    await screen.findByText("start of Side");
+    const marked = document.querySelector('[data-message-id="side-m6"]')!;
+    await waitFor(() => expect(marked.classList.contains("jump-highlight")).toBe(true));
+    expect(intoView.at(-1)).toBe("side-m6");
+    expect(list().scrollTop).toBe(500);
+  });
+
+  it("S-A7 quick clicks through three loading branches leave each saved place unchanged", async () => {
+    useThreads([CENTER, L1, B, C]);
+    const spots = {
+      l1: { id: "l1-m2", offset: 40, top: 240 },
+      b: { id: "b-m5", offset: 10, top: 510 },
+      c: { id: "c-m1", offset: 70, top: 170 },
+    };
+    seed(KEY, spots);
+    await start();
+    userScroll(300);
+    const pending = new Map<string, (view: ThreadView) => void>();
+    const real = mocked.getMessages.getMockImplementation()!;
+    mocked.getMessages.mockImplementation((id) => new Promise<ThreadView>((resolve) => pending.set(id, resolve)));
+    await open("Level one", false);
+    userScroll(310); // still the main chat's list on screen
+    await open("Beta", false);
+    await open("Gamma", false);
+    for (const id of ["c", "l1", "b"]) {
+      const view = await real(id);
+      await act(async () => pending.get(id)!(view));
+    }
+    mocked.getMessages.mockImplementation(real);
+    expect(screen.getByText("start of Gamma")).toBeTruthy();
+    expect(screen.queryByText("start of Beta")).toBeNull();
+    expect(list().scrollTop).toBe(170);
+    pageHide();
+    expect(savedSpots()).toEqual({ ...spots, center: { id: "center-m3", offset: 10, top: 310 } });
+    for (const title of ["Level one", "Beta", "Trip"] as const) await open(title);
+    expect(list().scrollTop).toBe(310);
+    pageHide();
+    expect(savedSpots()).toEqual({ ...spots, center: { id: "center-m3", offset: 10, top: 310 } });
+  });
+
+  it("S-A8 deleting a branch or a conversation leaves no saved place behind", async () => {
+    useThreads([CENTER, L1, L2, L3]);
+    mocked.listConversations.mockResolvedValue([CHAT, OTHER]);
+    seed("tangents-branch-state:c2", { "o-center": { id: "o-center-m2", offset: 0, top: 200 } });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    await start();
+    userScroll(100);
+    await open("Level one");
+    userScroll(200);
+    await open("Level two");
+    userScroll(300);
+    await open("Level three");
+    userScroll(400);
+    pageHide();
+    expect(Object.keys(savedSpots()).sort()).toEqual(["center", "l1", "l2", "l3"]);
+
+    mocked.deleteThread.mockResolvedValue(undefined as never);
+    useThreads([CENTER, L1]);
+    fireEvent.click(document.querySelector('button[aria-label="Delete Level two"]')!);
+    await waitFor(() => expect(Object.keys(savedSpots()).sort()).toEqual(["center", "l1"]));
+    await screen.findByText("start of Level one");
+    pageHide();
+    expect(Object.keys(savedSpots()).sort()).toEqual(["center", "l1"]);
+
+    mocked.deleteConversation.mockResolvedValue(undefined as never);
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Other chat" }));
+    await waitFor(() => expect(localStorage.getItem("tangents-branch-state:c2")).toBeNull());
+
+    mocked.listConversations.mockResolvedValue([CHAT]);
+    fireEvent.click(screen.getByRole("button", { name: "Delete Trip" }));
+    await waitFor(() => expect(localStorage.getItem(KEY)).toBeNull());
+    pageHide();
+    expect(localStorage.getItem(KEY)).toBeNull();
+    confirm.mockRestore();
+  });
+
+  it("S-A9 refused storage or broken saved data opens branches at the latest message with no error", async () => {
+    const working = globalThis.localStorage;
+    const refuse = () => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+    // Storage refuses every write (reads find nothing saved).
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: refuse, removeItem: refuse, clear: refuse });
+    try {
+      const first = await start();
+      expect(list().scrollTop).toBe(maxTop());
+      await open("Side");
+      expect(list().scrollTop).toBe(maxTop());
+      userScroll(200);
+      pageHide();
+      first.unmount();
+      cleanup();
+      await start();
+      await open("Side");
+      expect(list().scrollTop).toBe(maxTop());
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      vi.stubGlobal("localStorage", working);
+    }
+    cleanup();
+
+    localStorage.setItem(KEY, JSON.stringify({ v: 1, threads: { center: { scroll: { id: 5 } }, side: { scroll: "up" } } }));
+    await start();
+    expect(list().scrollTop).toBe(maxTop());
+    await open("Side");
+    expect(list().scrollTop).toBe(maxTop());
+    cleanup();
+    localStorage.setItem(KEY, "{not json");
+    await start("start of Side");
+    expect(list().scrollTop).toBe(maxTop());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
 let speakNow = () => {};
 
 /** A microphone that records one loud buffer, so dictation runs through the real mic button. */
