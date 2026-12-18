@@ -452,6 +452,12 @@ textarea {
   font-size: 10px;
 }
 
+/* Unsent-draft dot on a tree card: accent fill with a ring in the panel colour,
+   so it reads as a small cut-out on the card's corner in both themes. */
+.draft-dot {
+  box-shadow: 0 0 0 2px var(--panel);
+}
+
 /* ---------- Mic ---------- */
 
 .mic-idle {

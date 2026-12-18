@@ -665,6 +665,92 @@ describe("Per-branch drafts", () => {
     expect(saved().side).toBeUndefined();
     expect(localStorage.getItem(KEY)).toBeNull();
   });
+
+  describe("tree dots for unsent drafts", () => {
+    /** The tree card showing this title. */
+    function card(title: string): HTMLElement {
+      const label = within(document.querySelector("aside")!).getByText(title);
+      return label.closest<HTMLElement>(".react-flow__node")!;
+    }
+    // jsdom can't measure cards, so React Flow keeps them visibility:hidden and
+    // they get no computed name: find img roles, then check the label.
+    function hasDot(title: string): boolean {
+      return within(card(title))
+        .queryAllByRole("img", { hidden: true })
+        .some((el) => el.getAttribute("aria-label") === "Unsent draft");
+    }
+    function clearBox() {
+      act(() => {
+        editor().commands.setContent({ type: "doc", content: [{ type: "paragraph" }] }, { emitUpdate: true });
+      });
+    }
+    async function settled() {
+      await waitFor(() => expect(screen.getByRole("button", { name: /Chats/ }).hasAttribute("disabled")).toBe(false));
+    }
+
+    it("DRAFTS-2 A2 typing in the open branch shows its tree dot and clearing the text hides it", async () => {
+      await start();
+      await open("Side");
+      expect(hasDot("Side")).toBe(false);
+      expect(hasDot("Trip")).toBe(false);
+      type("h");
+      expect(hasDot("Side")).toBe(true);
+      type("ello");
+      expect(hasDot("Side")).toBe(true);
+      expect(hasDot("Trip")).toBe(false);
+      clearBox();
+      expect(hasDot("Side")).toBe(false);
+    });
+
+    it("DRAFTS-2 A3 the tree dot goes after a successful send and stays after a failed one", async () => {
+      mocked.streamMessage.mockImplementationOnce(async (threadId, content, ...rest) => {
+        const onEvent = rest[rest.length - 1] as (event: unknown) => void;
+        onEvent({ event: "user_message", data: msg("sent", threadId, "user", content) });
+      });
+      await start();
+      await open("Side");
+      type("ship it");
+      expect(hasDot("Side")).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(1));
+      await settled();
+      expect(hasDot("Side")).toBe(false);
+
+      mocked.streamMessage.mockImplementationOnce(async (...args) => {
+        const onEvent = args[args.length - 1] as (event: unknown) => void;
+        onEvent({ event: "error", data: { error: "Claude is overloaded" } });
+      });
+      type("try again");
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await screen.findByText(/Claude is overloaded/);
+      await settled();
+      expect(hasDot("Side")).toBe(true);
+    });
+
+    it("DRAFTS-2 A4 after a reload every branch with a saved draft shows its dot, nested side chats included", async () => {
+      useThreads([CENTER, L1, L2, L3]);
+      const first = await start();
+      type("main draft");
+      await open("Level one");
+      type("side draft");
+      await open("Level three");
+      type("deep draft");
+      await reload(first);
+      expect(hasDot("Trip")).toBe(true);
+      expect(hasDot("Level one")).toBe(true);
+      expect(hasDot("Level two")).toBe(false);
+      expect(hasDot("Level three")).toBe(true);
+    });
+
+    it("DRAFTS-2 A6 a draft of only spaces shows no tree dot", async () => {
+      await start();
+      await open("Side");
+      type("    ");
+      expect(hasDot("Side")).toBe(false);
+      type("x");
+      expect(hasDot("Side")).toBe(true);
+    });
+  });
 });
 
 describe("Reopening where I left off", () => {
