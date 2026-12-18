@@ -16,13 +16,13 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 SCRIPT = BACKEND_DIR / "scripts" / "sample_chats.py"
 
 
-def run_script(db_file: Path) -> subprocess.CompletedProcess:
+def run_script(db_file: Path, *args: str) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
     env["TANGENTS_DB"] = str(db_file)
     # Prove the Anthropic library is never even loaded by the command.
     code = (
         "import runpy, sys\n"
-        f"sys.argv = [{str(SCRIPT)!r}]\n"
+        f"sys.argv = {[str(SCRIPT), *args]!r}\n"
         "try:\n"
         f"    runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
         "except SystemExit as exc:\n"
@@ -206,3 +206,52 @@ def test_normal_startup_creates_no_sample_chats(api):
         assert conn.execute("SELECT COUNT(*) FROM threads WHERE id LIKE 'sample-%'").fetchone()[0] == 0
     finally:
         conn.close()
+
+
+def test_wide_option_adds_a_marked_wide_sample_chat(db_file):
+    result = run_script(db_file, "--wide")
+    assert result.returncode == 0, result.stderr
+    assert "ANTHROPIC_LOADED=False" in result.stdout
+
+    from app.main import app
+
+    with TestClient(app) as client:
+        samples = sample_chats(client)
+        wide = [c for c in samples if c["id"] == "sample-wide"]
+        assert len(wide) == 1
+        assert wide[0]["goal"].startswith("[Sample] Wide tree")
+        assert wide[0]["side_chat_count"] >= 16
+        threads = client.get("/api/conversations/sample-wide/tree").json()["threads"]
+        by_id = {t["id"]: t for t in threads}
+        sides = [t for t in threads if t["parent_thread_id"]]
+        assert len(sides) >= 16
+        assert all(t["id"].startswith("sample-") for t in threads)
+
+        def depth(t):
+            d = 0
+            while t["parent_thread_id"]:
+                t = by_id[t["parent_thread_id"]]
+                d += 1
+            return d
+
+        assert max(depth(t) for t in threads) >= 3
+        forks = [t["fork_message_id"] for t in sides]
+        shared = {f for f in forks if forks.count(f) >= 2}
+        assert len(shared) >= 2  # several side chats forked from the same message
+        center = next(t for t in threads if t["parent_thread_id"] is None)
+        assert sum(1 for t in sides if t["parent_thread_id"] == center["id"]) >= 5
+        for side in sides:
+            view = client.get(f"/api/threads/{side['id']}/messages").json()
+            assert view["messages"][0]["parent_id"] == side["fork_message_id"]
+            assert view["forked_from"]["role"] == "assistant"
+        first_counts = {c["id"]: c["side_chat_count"] for c in samples}
+
+    # Running again replaces it rather than adding another.
+    assert run_script(db_file, "--wide").returncode == 0
+    with TestClient(app) as client:
+        assert {c["id"]: c["side_chat_count"] for c in sample_chats(client)} == first_counts
+
+    # Without the option there is no wide chat.
+    assert run_script(db_file).returncode == 0
+    with TestClient(app) as client:
+        assert "sample-wide" not in {c["id"] for c in sample_chats(client)}

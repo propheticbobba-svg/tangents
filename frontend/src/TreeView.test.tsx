@@ -1,8 +1,44 @@
-import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { TreeView } from "./TreeView";
+import { READABLE_ZOOM, TreeView } from "./TreeView";
 import type { Thread } from "./types";
+
+// jsdom has no layout, so React Flow sees a 0×0 pane. Tests that set `flow.pane`
+// get that pane size and spies for the view calls; the rest use React Flow as is.
+const flow = vi.hoisted(() => {
+  const state = {
+    pane: null as { width: number; height: number } | null,
+    viewport: { x: 0, y: 0, zoom: 1 },
+    fitView: vi.fn(async (_options?: unknown) => true),
+    setCenter: vi.fn(async (_x: number, _y: number, _options?: unknown) => true),
+    getViewport: () => state.viewport,
+    store: null as null | { getState: () => { fitViewQueued: boolean; minZoom: number } },
+  };
+  return state;
+});
+
+vi.mock("@xyflow/react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@xyflow/react")>();
+  return {
+    ...actual,
+    useStore: ((selector: (state: unknown) => unknown, equality?: unknown) =>
+      actual.useStore(
+        (state) => selector(flow.pane ? { ...state, width: flow.pane.width, height: flow.pane.height } : state),
+        equality as never,
+      )) as typeof actual.useStore,
+    useStoreApi: (() => {
+      const store = actual.useStoreApi();
+      flow.store = store as never;
+      return store;
+    }) as typeof actual.useStoreApi,
+    useReactFlow: (() => {
+      const real = actual.useReactFlow();
+      if (!flow.pane) return real;
+      return { ...real, fitView: flow.fitView, setCenter: flow.setCenter, getViewport: flow.getViewport };
+    }) as typeof actual.useReactFlow,
+  };
+});
 
 beforeAll(() => {
   class ResizeObserverStub {
@@ -11,6 +47,11 @@ beforeAll(() => {
     disconnect() {}
   }
   vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+  // React Flow reads the pane's zoom from the CSS transform when it measures cards.
+  class DOMMatrixReadOnlyStub {
+    m22 = 1;
+  }
+  vi.stubGlobal("DOMMatrixReadOnly", DOMMatrixReadOnlyStub);
   HTMLCanvasElement.prototype.getContext = (() => ({
     font: "",
     measureText: (text: string) => ({ width: text.length * 8 }),
@@ -191,5 +232,242 @@ describe("TreeView unsent-draft dot", () => {
     fireEvent.click(deleteButton("Rust lifetimes")!);
     expect(onDelete).toHaveBeenCalledWith("side");
     expect(onSelect).not.toHaveBeenCalled();
+  });
+});
+
+describe("TreeView view placement", () => {
+  // A wide tree like the user's: 18 side chats, several forked from the same
+  // message, some nested three deep (mirrors the --wide sample chat).
+  const WIDE: [string, string | null, string][] = [
+    ["s01", null, "Guessing a number with feedback loops"],
+    ["s02", null, "Batch Size and Epochs Vocabulary"],
+    ["s03", null, "Why learning rates need warm-up"],
+    ["s04", null, "Overfitting versus underfitting in plain words"],
+    ["s05", null, "Gradient descent on a hilly landscape"],
+    ["s06", null, "Activation functions compared side by side"],
+    ["s07", null, "Dropout as a team of tired experts"],
+    ["s08", "s01", "Binary search as a guessing game"],
+    ["s09", "s01", "Hot and cold hints for children"],
+    ["s10", "s02", "Mini-batches and memory limits"],
+    ["s11", "s04", "Validation curves that cross over"],
+    ["s12", "s05", "Momentum like a ball rolling downhill"],
+    ["s13", "s05", "Saddle points and flat plateaus"],
+    ["s14", "s06", "ReLU and the dying neuron problem"],
+    ["s15", "s08", "Counting the steps of a binary search"],
+    ["s16", "s12", "Adam optimiser in one paragraph"],
+    ["s17", "s12", "Nesterov momentum looks ahead"],
+    ["s18", "s14", "Leaky ReLU and its small slope"],
+  ];
+  const wide: Thread[] = [
+    thread({ id: "center", title: "Center" }),
+    ...WIDE.map(([id, parent, title], index) =>
+      thread({
+        id,
+        title,
+        parent_thread_id: parent ?? "center",
+        fork_message_id: `msg-${parent ?? "center"}`,
+        created_at: `2026-01-01T00:${String(index + 1).padStart(2, "0")}:00Z`,
+      }),
+    ),
+  ];
+  // The sample chat with 3 side chats: a chain three deep.
+  const small: Thread[] = [
+    thread({ id: "center", title: "Center" }),
+    thread({ id: "a", parent_thread_id: "center", title: "Sample side chat A", created_at: "2026-01-01T00:01:00Z" }),
+    thread({ id: "b", parent_thread_id: "a", title: "Sample side chat B", created_at: "2026-01-01T00:02:00Z" }),
+    thread({ id: "c", parent_thread_id: "b", title: "Sample side chat C", created_at: "2026-01-01T00:03:00Z" }),
+  ];
+  // The tree panel's size beside the chat at 1280 × 800, and stacked under it at 400 px.
+  const DESKTOP = { width: 380, height: 560 };
+  const PHONE = { width: 400, height: 480 };
+  type Pane = typeof DESKTOP;
+  type Viewport = { x: number; y: number; zoom: number };
+  type CenterCall = [number, number, { zoom: number }];
+
+  function setup(pane: Pane) {
+    flow.pane = pane;
+    flow.viewport = { x: 0, y: 0, zoom: 1 };
+    flow.fitView.mockClear();
+    flow.setCenter.mockClear();
+  }
+
+  afterEach(() => {
+    flow.pane = null;
+  });
+
+  function view(props: Partial<ComponentProps<typeof TreeView>>) {
+    return (
+      <div style={{ width: 800, height: 600 }}>
+        <TreeView
+          threads={wide}
+          activeThreadId="center"
+          onSelect={vi.fn()}
+          onDelete={vi.fn()}
+          disabled={false}
+          colorMode="light"
+          {...props}
+        />
+      </div>
+    );
+  }
+
+  const nodeOf = (id: string) => document.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`)!;
+  const lastCenter = () => flow.setCenter.mock.calls.at(-1) as unknown as CenterCall;
+
+  /** The viewport React Flow ends at after setCenter(x, y, { zoom }). */
+  function viewportAfter([x, y, { zoom }]: CenterCall, pane: Pane): Viewport {
+    return { x: pane.width / 2 - x * zoom, y: pane.height / 2 - y * zoom, zoom };
+  }
+
+  /** Where a card sits on screen under a viewport. */
+  function rectUnder(id: string, viewport: Viewport) {
+    const node = nodeOf(id);
+    const match = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)/.exec(node.style.transform)!;
+    const left = Number(match[1]) * viewport.zoom + viewport.x;
+    const top = Number(match[2]) * viewport.zoom + viewport.y;
+    const width = parseFloat(node.style.width) * viewport.zoom;
+    return { left, top, right: left + width, bottom: top + 60 * viewport.zoom };
+  }
+
+  function expectInside(rect: ReturnType<typeof rectUnder>, pane: Pane) {
+    expect(rect.left).toBeGreaterThanOrEqual(0);
+    expect(rect.top).toBeGreaterThanOrEqual(0);
+    expect(rect.right).toBeLessThanOrEqual(pane.width);
+    expect(rect.bottom).toBeLessThanOrEqual(pane.height);
+  }
+
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 80));
+
+  it("A1 a big tree opens centred on the open branch's box, fully inside the panel", async () => {
+    setup(DESKTOP);
+    render(view({ activeThreadId: "s15" }));
+
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    expect(flow.fitView).not.toHaveBeenCalled();
+    const after = viewportAfter(lastCenter(), DESKTOP);
+    expectInside(rectUnder("s15", after), DESKTOP);
+    // Its parent is in view too, where there is room.
+    expectInside(rectUnder("s08", after), DESKTOP);
+  });
+
+  it("A2 a big tree is never shrunk below 80% of full size", async () => {
+    setup(DESKTOP);
+    render(view({ activeThreadId: "center" }));
+
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    expect(READABLE_ZOOM).toBeGreaterThanOrEqual(0.8);
+    for (const call of flow.setCenter.mock.calls as unknown as CenterCall[]) {
+      expect(call[2].zoom).toBeGreaterThanOrEqual(0.8);
+    }
+    expect(flow.fitView).not.toHaveBeenCalled();
+    expectInside(rectUnder("center", viewportAfter(lastCenter(), DESKTOP)), DESKTOP);
+  });
+
+  it("A3 every side chat box in a big tree can be clicked to open it and the tree pans", () => {
+    const onSelect = vi.fn();
+    const { container } = render(view({ onSelect, activeThreadId: "center" }));
+
+    // Drag pans the tree (scroll does too), with no limit on how far, so every box can be reached.
+    expect(container.querySelector(".react-flow__pane")?.className).toContain("draggable");
+    for (const [id] of WIDE) {
+      fireEvent.click(nodeOf(id));
+      expect(onSelect).toHaveBeenLastCalledWith(id);
+    }
+    expect(onSelect).toHaveBeenCalledTimes(WIDE.length);
+    // "Fit View" and "Zoom Out" may shrink a big tree enough to show it whole.
+    expect(flow.store!.getState().minZoom).toBeLessThanOrEqual(0.1);
+  });
+
+  it("A4 after a reload in a far side chat, a fit React Flow had waiting cannot undo the centring", async () => {
+    setup(DESKTOP);
+    // A reload mounts the tree straight onto the side chat that was open.
+    render(view({ activeThreadId: "s17" }));
+
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    expectInside(rectUnder("s17", viewportAfter(lastCenter(), DESKTOP)), DESKTOP);
+    // React Flow runs a waiting fit at the next card measurement (fonts loading):
+    // none is left to pull the view back to the whole tree.
+    expect(flow.store!.getState().fitViewQueued).toBe(false);
+    expect(flow.fitView).not.toHaveBeenCalled();
+  });
+
+  it("A4 opening a side chat whose box is out of view moves the tree to it", async () => {
+    setup(DESKTOP);
+    const { rerender } = render(view({ activeThreadId: "center" }));
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    flow.viewport = viewportAfter(lastCenter(), DESKTOP);
+    flow.setCenter.mockClear();
+
+    // s18 is far to the right, outside the current view (as from the path bar or search).
+    expect(rectUnder("s18", flow.viewport).right).toBeGreaterThan(DESKTOP.width);
+    rerender(view({ activeThreadId: "s18" }));
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    expectInside(rectUnder("s18", viewportAfter(lastCenter(), DESKTOP)), DESKTOP);
+    expect(flow.fitView).not.toHaveBeenCalled();
+  });
+
+  it("does not move the tree when the newly open box is already in view", async () => {
+    setup(DESKTOP);
+    const { rerender } = render(view({ activeThreadId: "s15" }));
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    flow.viewport = viewportAfter(lastCenter(), DESKTOP);
+    flow.setCenter.mockClear();
+
+    // s08, the parent, was brought into view with it.
+    rerender(view({ activeThreadId: "s08" }));
+    await settle();
+    expect(flow.setCenter).not.toHaveBeenCalled();
+    expect(flow.fitView).not.toHaveBeenCalled();
+  });
+
+  it("keeps a hand pan when the open branch has not changed", async () => {
+    setup(DESKTOP);
+    const { rerender } = render(view({ activeThreadId: "s15" }));
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    flow.setCenter.mockClear();
+    // The user drags the open box out of view, then the tree is re-fetched
+    // (a new list, same chats) and a draft dot appears while typing.
+    flow.viewport = { x: -5000, y: 0, zoom: 0.8 };
+    rerender(view({ activeThreadId: "s15", threads: [...wide] }));
+    rerender(view({ activeThreadId: "s15", threads: [...wide], draftThreadIds: new Set(["s15"]) }));
+    await settle();
+    expect(flow.setCenter).not.toHaveBeenCalled();
+    expect(flow.fitView).not.toHaveBeenCalled();
+  });
+
+  it("A5 a chat with 3 side chats is fitted whole at full size as before", async () => {
+    setup(DESKTOP);
+    const { rerender } = render(view({ threads: small, activeThreadId: "c" }));
+
+    await waitFor(() => expect(flow.fitView).toHaveBeenCalled());
+    rerender(view({ threads: small, activeThreadId: "a" }));
+    await waitFor(() => expect(flow.fitView.mock.calls.length).toBeGreaterThan(1));
+    for (const [options] of flow.fitView.mock.calls) {
+      expect(options).toMatchObject({ padding: 0.25, maxZoom: 1 });
+    }
+    expect(flow.setCenter).not.toHaveBeenCalled();
+  });
+
+  it("A6 at phone width a big tree shows the open branch's box fully inside the panel", async () => {
+    setup(PHONE);
+    render(view({ activeThreadId: "s04" }));
+
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    expect(flow.fitView).not.toHaveBeenCalled();
+    const call = lastCenter();
+    expect(call[2].zoom).toBeGreaterThanOrEqual(0.8);
+    expectInside(rectUnder("s04", viewportAfter(call, PHONE)), PHONE);
+  });
+
+  it("on a panel narrower than the open card, shrinks only enough to fit it", async () => {
+    const pane = { width: 240, height: 480 };
+    setup(pane);
+    render(view({ activeThreadId: "s04" }));
+
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    const call = lastCenter();
+    expect(call[2].zoom).toBeLessThan(READABLE_ZOOM);
+    expect(call[2].zoom).toBeGreaterThanOrEqual(0.5);
+    expectInside(rectUnder("s04", viewportAfter(call, pane)), pane);
   });
 });
