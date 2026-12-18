@@ -115,6 +115,8 @@ beforeAll(() => {
 let scrolls: number;
 
 beforeEach(() => {
+  // A fresh browser each test: a reload reopens the remembered chat, which must not leak between tests.
+  localStorage.clear();
   marked = new Set();
   scrolls = 0;
   Element.prototype.scrollIntoView = () => {

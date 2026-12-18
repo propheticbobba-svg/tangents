@@ -282,6 +282,8 @@ describe("Search inside the app", () => {
   };
 
   beforeEach(() => {
+    // A fresh browser each test: a reload reopens the remembered chat, which must not leak between tests.
+    localStorage.clear();
     mocked.listConversations.mockResolvedValue([
       { id: "conv-1", goal: "First chat", goal_snippet: "First chat", created_at: "2026-01-01T00:00:00Z" },
       { id: "conv-2", goal: "Second chat", goal_snippet: "Second chat", created_at: "2026-01-01T00:00:00Z" },
