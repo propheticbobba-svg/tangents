@@ -33,6 +33,17 @@ cd frontend && npm test       # same thing, from the app folder
 
 Both run the server's pytest suite (`backend/tests`) and the screen's vitest suite, each verbose so every test shows by name, and fail if either fails. The server tests run through `uv run`, which builds the Python environment from `backend/pyproject.toml` on the fly, so no `backend/.venv` is needed. If uv is missing and no Python with the backend packages is found, the run fails with setup steps (install uv, then `cd backend && uv sync`); it never passes without running the server tests. To run only the screen tests: `cd frontend && npm run test:ui`.
 
+## Sample chats
+
+To try long chats without calling Claude, fill the database with ready-made samples:
+
+```bash
+cd backend && uv run python scripts/sample_chats.py
+# or, from the repo root: python3 backend/scripts/sample_chats.py
+```
+
+It adds two chats named `[Sample] …`. The long one has a 44-message main chat and side chats nested three deep (A › B › C), 24 messages each, forked from assistant replies. Every message is numbered ("Sample reply 18 (Side chat B)"), and some replies hold a formula, a code block or a long paragraph. No API key is needed. Running it again replaces only its own samples (every id starts with `sample-`); other chats are never changed. The app never adds samples at start-up. Set `TANGENTS_DB` to fill a different database file.
+
 ## Environment
 
 Copy `backend/.env.example` to `backend/.env`. The file is gitignored.
