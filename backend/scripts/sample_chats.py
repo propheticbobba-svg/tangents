@@ -5,6 +5,8 @@ Run on purpose only; the app never runs this at start-up.
     cd backend && uv run python scripts/sample_chats.py
     # or, from the repo root, with any Python 3.10+:
     python3 backend/scripts/sample_chats.py
+    # add --wide for one more chat with a wide tree of 18 side chats:
+    python3 backend/scripts/sample_chats.py --wide
 
 Writes to backend/tangents.db (or TANGENTS_DB when set). Every row it writes
 has an id starting with "sample-". Running it again replaces those sample
@@ -13,6 +15,7 @@ chats; no other chat, side chat or message is read, changed or deleted.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sqlite3
 import sys
@@ -180,29 +183,93 @@ def _seed_short(conn: sqlite3.Connection, clock: _Clock) -> None:
     )
 
 
+WIDE_CONVERSATION_ID = f"{SAMPLE_PREFIX}wide"
+
+# (key, parent key or None for the main chat, index of the parent's message it forks from, title)
+# Several share a fork message and some are nested, so the tree is wide and a few levels deep.
+WIDE_SIDE_CHATS = (
+    ("s01", None, 1, "Guessing a number with feedback loops"),
+    ("s02", None, 1, "Batch Size and Epochs Vocabulary"),
+    ("s03", None, 1, "Why learning rates need warm-up"),
+    ("s04", None, 3, "Overfitting versus underfitting in plain words"),
+    ("s05", None, 3, "Gradient descent on a hilly landscape"),
+    ("s06", None, 5, "Activation functions compared side by side"),
+    ("s07", None, 7, "Dropout as a team of tired experts"),
+    ("s08", "s01", 1, "Binary search as a guessing game"),
+    ("s09", "s01", 1, "Hot and cold hints for children"),
+    ("s10", "s02", 3, "Mini-batches and memory limits"),
+    ("s11", "s04", 1, "Validation curves that cross over"),
+    ("s12", "s05", 1, "Momentum like a ball rolling downhill"),
+    ("s13", "s05", 3, "Saddle points and flat plateaus"),
+    ("s14", "s06", 1, "ReLU and the dying neuron problem"),
+    ("s15", "s08", 1, "Counting the steps of a binary search"),
+    ("s16", "s12", 1, "Adam optimiser in one paragraph"),
+    ("s17", "s12", 1, "Nesterov momentum looks ahead"),
+    ("s18", "s14", 3, "Leaky ReLU and its small slope"),
+)
+
+
+def _seed_wide(conn: sqlite3.Connection, clock: _Clock) -> None:
+    cid = WIDE_CONVERSATION_ID
+    center = _add_conversation(
+        conn, clock, cid, f"{SAMPLE_TITLE_PREFIX} Wide tree with {len(WIDE_SIDE_CHATS)} side chats"
+    )
+    message_ids = {
+        None: _add_thread(
+            conn, clock, thread_id=center, conversation_id=cid, title="Center",
+            parent_thread_id=None, fork_message_id=None, label="Wide main chat", count=8,
+        )
+    }
+    thread_ids: dict[str | None, str] = {None: center}
+    for key, parent, fork_index, title in WIDE_SIDE_CHATS:
+        thread_id = f"{cid}-{key}"
+        thread_ids[key] = thread_id
+        # Odd indexes are assistant replies, the only messages a side chat forks from.
+        message_ids[key] = _add_thread(
+            conn, clock, thread_id=thread_id, conversation_id=cid, title=title,
+            parent_thread_id=thread_ids[parent], fork_message_id=message_ids[parent][fork_index],
+            label=title, count=4,
+        )
+
+
 SAMPLE_CONVERSATION_IDS = (f"{SAMPLE_PREFIX}short", f"{SAMPLE_PREFIX}long")
 
 
-def seed(conn: sqlite3.Connection) -> list[str]:
-    """Replace this script's own sample chats. Returns their conversation ids."""
-    for cid in SAMPLE_CONVERSATION_IDS:
+def seed(conn: sqlite3.Connection, *, wide: bool = False) -> list[str]:
+    """Replace this script's own sample chats. Returns the ids of the chats it made.
+
+    With wide=True it also makes one chat with a wide tree of side chats.
+    """
+    for cid in (*SAMPLE_CONVERSATION_IDS, WIDE_CONVERSATION_ID):
         delete_conversation(conn, cid)  # no-op when absent; only this chat's rows
     clock = _Clock(datetime.now(timezone.utc) - timedelta(hours=2))
     try:
         _seed_short(conn, clock)
+        if wide:
+            _seed_wide(conn, clock)
         _seed_long(conn, clock)  # last, so it is the most recently used
         conn.commit()
     except Exception:
         conn.rollback()
         raise
-    return list(SAMPLE_CONVERSATION_IDS)
+    ids = list(SAMPLE_CONVERSATION_IDS)
+    if wide:
+        ids.append(WIDE_CONVERSATION_ID)
+    return ids
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Add ready-made sample chats.")
+    parser.add_argument(
+        "--wide",
+        action="store_true",
+        help=f"also add a chat with a wide tree of {len(WIDE_SIDE_CHATS)} side chats",
+    )
+    args = parser.parse_args([] if argv is None else argv)
     init_db()
     conn = connect()
     try:
-        ids = seed(conn)
+        ids = seed(conn, wide=args.wide)
     finally:
         conn.close()
     print(f"Added {len(ids)} sample chats to {db_path()}")
@@ -210,4 +277,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

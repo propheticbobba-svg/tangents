@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BackgroundVariant,
@@ -9,6 +9,7 @@ import {
   ReactFlowProvider,
   useReactFlow,
   useStore,
+  useStoreApi,
   useUpdateNodeInternals,
   type Edge,
   type Node,
@@ -163,6 +164,103 @@ function layout(
   return { nodes, edges };
 }
 
+// Trees that only fit below FIT_FLOOR are not shrunk to fit: they show at
+// READABLE_ZOOM and open on the open branch instead. Trees that fit at FIT_FLOOR
+// or more are fitted whole, as before. 90% keeps card text easy to read and
+// safely above 80% of a small tree's full size.
+export const FIT_FLOOR = 0.8;
+export const READABLE_ZOOM = 0.9;
+// The open branch's card may go below READABLE_ZOOM only if it is wider than the
+// panel itself (a very long title on a phone), and never below this.
+const MIN_FOCUS_ZOOM = 0.5;
+// How far "Fit View" and "Zoom Out" may shrink the tree (React Flow's default, 0.5,
+// left a big tree cut off even after Fit View).
+const USER_MIN_ZOOM = 0.1;
+const FIT_PADDING = 0.25;
+// Space kept between the open branch's card and the panel edge, in screen px.
+const EDGE_MARGIN = 12;
+// A card's rendered height: py-2.5, the kind line, the title and the border.
+// Rows are NODE_H apart; the card itself is a little shorter.
+const CARD_H = 60;
+
+type Box = { x: number; y: number; width: number; height: number };
+type Size = { width: number; height: number };
+type ViewportLike = { x: number; y: number; zoom: number };
+type LaidOutNode = Pick<Node, "id" | "position" | "style">;
+type LaidOutEdge = Pick<Edge, "source" | "target">;
+
+export type ViewPlan = { kind: "fit" } | { kind: "center"; x: number; y: number; zoom: number };
+
+function boxOf(node: LaidOutNode): Box {
+  const width = typeof node.style?.width === "number" ? node.style.width : 0;
+  return { x: node.position.x, y: node.position.y, width, height: CARD_H };
+}
+
+function boundsOf(boxes: Box[]): Box {
+  const left = Math.min(...boxes.map((box) => box.x));
+  const top = Math.min(...boxes.map((box) => box.y));
+  const right = Math.max(...boxes.map((box) => box.x + box.width));
+  const bottom = Math.max(...boxes.map((box) => box.y + box.height));
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+/** The zoom React Flow's fitView({ padding: 0.25, maxZoom: 1 }) would pick. */
+export function fitZoom(nodes: LaidOutNode[], pane: Size): number {
+  if (nodes.length === 0) return 1;
+  const bounds = boundsOf(nodes.map(boxOf));
+  const usableWidth = pane.width / (1 + FIT_PADDING);
+  const usableHeight = pane.height / (1 + FIT_PADDING);
+  return Math.min(usableWidth / Math.max(bounds.width, 1), usableHeight / Math.max(bounds.height, 1), 1);
+}
+
+/**
+ * How to show the tree in a pane: fit it whole when it fits at a readable size
+ * (small trees, as before), otherwise centre the open branch at a readable zoom,
+ * with its parent too when both fit.
+ */
+export function planView(
+  nodes: LaidOutNode[],
+  edges: LaidOutEdge[],
+  activeId: string | null,
+  pane: Size,
+): ViewPlan {
+  if (nodes.length === 0 || fitZoom(nodes, pane) >= FIT_FLOOR) return { kind: "fit" };
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const active = (activeId && byId.get(activeId)) || nodes[0]!;
+  const activeBox = boxOf(active);
+  const roomX = Math.max(pane.width - EDGE_MARGIN * 2, 1);
+  const roomY = Math.max(pane.height - EDGE_MARGIN * 2, 1);
+  const zoom = Math.max(
+    MIN_FOCUS_ZOOM,
+    Math.min(READABLE_ZOOM, roomX / Math.max(activeBox.width, 1), roomY / activeBox.height),
+  );
+  const parentId = edges.find((edge) => edge.target === active.id)?.source;
+  const parent = parentId ? byId.get(parentId) : undefined;
+  let focus = activeBox;
+  if (parent) {
+    const both = boundsOf([activeBox, boxOf(parent)]);
+    if (both.width * zoom <= roomX && both.height * zoom <= roomY) focus = both;
+  }
+  const tree = boundsOf(nodes.map(boxOf));
+  const centreOn = tree.height * zoom <= roomY ? tree : focus;
+  return {
+    kind: "center",
+    x: focus.x + focus.width / 2,
+    y: centreOn.y + centreOn.height / 2,
+    zoom,
+  };
+}
+
+/** Whether a node's card is fully inside the pane under this viewport. */
+export function isNodeInView(node: LaidOutNode, viewport: ViewportLike, pane: Size): boolean {
+  const box = boxOf(node);
+  const left = box.x * viewport.zoom + viewport.x;
+  const top = box.y * viewport.zoom + viewport.y;
+  const right = left + box.width * viewport.zoom;
+  const bottom = top + box.height * viewport.zoom;
+  return left >= 0 && top >= 0 && right <= pane.width && bottom <= pane.height;
+}
+
 function handleClass(active: boolean): string {
   return `!h-[5px] !w-[5px] !min-h-0 !min-w-0 !border-0 ${active ? "!bg-accent" : "!bg-muted"}`;
 }
@@ -235,7 +333,7 @@ function Canvas({
   disabled: boolean;
   colorMode: "light" | "dark";
 }) {
-  const { fitView } = useReactFlow();
+  const { fitView, setCenter, getViewport } = useReactFlow();
   const updateNodeInternals = useUpdateNodeInternals();
   const onDeleteRef = useRef(onDelete);
   onDeleteRef.current = onDelete;
@@ -271,33 +369,98 @@ function Canvas({
     };
   }, []);
 
+  const paneWidth = useStore((state) => state.width);
+  const paneHeight = useStore((state) => state.height);
+  const graphRef = useRef(graph);
+  graphRef.current = graph;
+  const activeRef = useRef(activeThreadId);
+  activeRef.current = activeThreadId;
+  const paneRef = useRef({ width: paneWidth, height: paneHeight });
+  paneRef.current = { width: paneWidth, height: paneHeight };
+  // What the view was last placed for, so a re-render that changes nothing about
+  // the open branch (a refetch, a draft dot) leaves a hand pan alone.
+  const placedRef = useRef<{ root: string; active: string | null; x: number; y: number; big: boolean } | null>(null);
+  // Where the last centring is heading, while it animates: getViewport() would
+  // give a point part-way there.
+  const targetRef = useRef<{ viewport: ViewportLike; until: number } | null>(null);
+  const retryRef = useRef(0);
+  const store = useStoreApi();
+
+  useEffect(() => () => cancelAnimationFrame(retryRef.current), []);
+
+  const place = useCallback(
+    (paneChanged: boolean, duration: number) => {
+      const { nodes: laidOut, edges } = graphRef.current;
+      const pane = paneRef.current;
+      if (pane.width === 0 || pane.height === 0 || laidOut.length === 0) {
+        void fitView({ padding: FIT_PADDING, maxZoom: 1, duration });
+        return;
+      }
+      if (!store.getState().panZoom) {
+        // React Flow can't move the view yet: try again next frame.
+        cancelAnimationFrame(retryRef.current);
+        retryRef.current = requestAnimationFrame(() => place(paneChanged, duration));
+        return;
+      }
+      const plan = planView(laidOut, edges, activeRef.current, pane);
+      const active = laidOut.find((node) => node.id === activeRef.current) ?? laidOut[0]!;
+      const previous = placedRef.current;
+      const current = {
+        root: laidOut[0]!.id,
+        active: activeRef.current,
+        x: active.position.x,
+        y: active.position.y,
+        big: plan.kind === "center",
+      };
+      placedRef.current = current;
+      if (plan.kind === "fit") {
+        targetRef.current = null;
+        void fitView({ padding: FIT_PADDING, maxZoom: 1, duration });
+        return;
+      }
+      // React Flow runs a fit at the next card measurement (fonts loading, say),
+      // not straight away. Drop any still waiting so it can't undo this view.
+      if (store.getState().fitViewQueued) store.setState({ fitViewQueued: false, fitViewOptions: undefined });
+      const fresh = !previous || previous.root !== current.root || !previous.big;
+      const openBranchMoved =
+        !!previous &&
+        (previous.active !== current.active || previous.x !== current.x || previous.y !== current.y);
+      if (!fresh && !openBranchMoved && !paneChanged) return;
+      const target = targetRef.current;
+      const now = performance.now();
+      const viewport = target && now < target.until ? target.viewport : getViewport();
+      if (!fresh && isNodeInView(active, viewport, pane)) return;
+      const ms = reducedMotion ? 0 : duration;
+      targetRef.current = {
+        viewport: { x: pane.width / 2 - plan.x * plan.zoom, y: pane.height / 2 - plan.y * plan.zoom, zoom: plan.zoom },
+        until: now + ms + 50,
+      };
+      void setCenter(plan.x, plan.y, { zoom: plan.zoom, duration: ms });
+    },
+    [fitView, getViewport, setCenter, reducedMotion, store],
+  );
+
   useEffect(() => {
     // React Flow hides a node until it has measured it, and replaces of the
     // nodes prop clear that measurement. A card whose size did not change never
     // gets another ResizeObserver callback, so the center stays invisible after
-    // a fork. Measure here, then fit the view once those sizes are stored.
+    // a fork. Measure here, then place the view once those sizes are stored.
     updateNodeInternals(graph.nodes.map((node) => node.id));
     let second = 0;
     const first = requestAnimationFrame(() => {
-      second = requestAnimationFrame(() => {
-        void fitView({ padding: 0.25, maxZoom: 1, duration: 200 });
-      });
+      second = requestAnimationFrame(() => place(false, 200));
     });
     return () => {
       cancelAnimationFrame(first);
       cancelAnimationFrame(second);
     };
-  }, [graph, fitView, updateNodeInternals]);
-
-  const paneWidth = useStore((state) => state.width);
+  }, [graph, place, updateNodeInternals]);
 
   useEffect(() => {
     if (paneWidth === 0) return;
-    const frame = requestAnimationFrame(() => {
-      void fitView({ padding: 0.25, maxZoom: 1 });
-    });
+    const frame = requestAnimationFrame(() => place(true, 0));
     return () => cancelAnimationFrame(frame);
-  }, [paneWidth, fitView]);
+  }, [paneWidth, paneHeight, place]);
 
   return (
     <ReactFlow
@@ -306,7 +469,10 @@ function Canvas({
       nodeTypes={nodeTypes}
       colorMode={colorMode}
       fitView
-      fitViewOptions={{ padding: 0.25, maxZoom: 1 }}
+      fitViewOptions={{ padding: FIT_PADDING, maxZoom: 1, minZoom: FIT_FLOOR }}
+      // The view never shrinks a tree below READABLE_ZOOM by itself, but "Fit View"
+      // and "Zoom Out" can show a big tree whole when you ask.
+      minZoom={USER_MIN_ZOOM}
       nodesDraggable={false}
       nodesConnectable={false}
       elementsSelectable={false}
