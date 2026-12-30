@@ -1875,4 +1875,158 @@ describe("Ghost cards for suggested side chats", () => {
     expect(mocked.createThread).toHaveBeenCalledTimes(1);
     expect((await api.getTree("c1")).threads.map((t) => t.id)).toEqual(["center", "ta", "tb", "new1"]);
   });
+
+  describe("Suggestions switch", () => {
+    const suggestionsSwitch = () => screen.getByRole("switch", { name: "Show suggested side chats" });
+    const isOn = () => suggestionsSwitch().getAttribute("aria-checked") === "true";
+    const sentSuggestions = (call: number) => {
+      const args = mocked.streamMessage.mock.calls[call]!;
+      return args[args.length - 2];
+    };
+
+    function expectNoError() {
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(document.body.textContent).not.toMatch(/insecure|SecurityError|something went wrong|couldn't save/i);
+    }
+
+    it("A1 with nothing saved the Suggestions switch is on and the main chat shows its ghost cards", async () => {
+      localStorage.clear();
+      await start();
+      expect(suggestionsSwitch().textContent).toContain("Suggestions");
+      expect(isOn()).toBe(true);
+      expect(document.querySelector("header")!.contains(suggestionsSwitch())).toBe(true);
+      expect(ghostQuestions()).toEqual(MAIN_QS.map((q) => q.text));
+    });
+
+    it("A2 turning Suggestions off hides every ghost card, keeps real side chats, and other branches and chats show none", async () => {
+      // A second chat whose main chat also has suggestions.
+      const OTHER: Conversation = { ...CHAT, id: "c2", goal: "Other chat", goal_snippet: "Other chat", side_chat_count: 0 };
+      const O_CENTER: Thread = { ...CENTER, id: "o-center", conversation_id: "c2", title: "Other chat" };
+      const trip = mocked.getTree.getMockImplementation()!;
+      const messages = mocked.getMessages.getMockImplementation()!;
+      mocked.listConversations.mockImplementation(async () => [{ ...CHAT, side_chat_count: 2 }, OTHER]);
+      mocked.getTree.mockImplementation(async (id) =>
+        id === "c2" ? ({ conversation_id: "c2", goal: "Other chat", threads: [O_CENTER] } as Tree) : trip(id),
+      );
+      mocked.getMessages.mockImplementation(async (id) =>
+        id === "o-center"
+          ? serverView(O_CENTER, [
+              msg("ou", "o-center", "user", "hello other"),
+              { ...msg("oa", "o-center", "assistant", "other answer"), suggestions: [Q("o1", "Other question?")] },
+            ])
+          : messages(id),
+      );
+
+      await start();
+      expect(ghostCards()).toHaveLength(3);
+      fireEvent.click(suggestionsSwitch());
+      expect(isOn()).toBe(false);
+      expect(ghostCards()).toHaveLength(0);
+      expect(realBoxes()).toEqual(["center", "ta", "tb"]);
+      expect(within(document.querySelector("aside")!).getByText("Side chat A")).toBeTruthy();
+
+      await open("Side chat A", "inside Side chat A");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ghostCards()).toHaveLength(0);
+      await open("Side chat B", "inside Side chat B");
+      expect(ghostCards()).toHaveLength(0);
+
+      fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+      fireEvent.click(await screen.findByRole("option", { name: /Other chat/ }));
+      await screen.findByText("other answer");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ghostCards()).toHaveLength(0);
+      expect(isOn()).toBe(false);
+    });
+
+    it("A3 Suggestions off is remembered after a reload and turning it on brings the open branch's ghosts back", async () => {
+      const first = await start();
+      fireEvent.click(suggestionsSwitch());
+      expect(ghostCards()).toHaveLength(0);
+
+      first.unmount();
+      cleanup();
+      render(<App />);
+      await screen.findByText("answer one");
+      await waitFor(chatsIdle);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(isOn()).toBe(false);
+      expect(ghostCards()).toHaveLength(0);
+
+      fireEvent.click(suggestionsSwitch());
+      expect(isOn()).toBe(true);
+      expect(ghostQuestions()).toEqual(MAIN_QS.map((q) => q.text));
+    });
+
+    it("A4 a message sent with Suggestions off asks for no suggestions, and with it on asks for them", async () => {
+      mocked.streamMessage.mockImplementation(async (threadId, content, ...rest) => {
+        const onEvent = rest[rest.length - 1] as (event: unknown) => void;
+        onEvent({ event: "user_message", data: msg(`u-${content}`, threadId, "user", content) });
+        onEvent({ event: "done", data: { ...msg(`a-${content}`, threadId, "assistant", "ok"), suggestions: [] } });
+      });
+      await start();
+
+      type("With suggestions");
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(1));
+      expect(sentSuggestions(0)).toBe(true);
+      await waitFor(chatsIdle);
+
+      fireEvent.click(suggestionsSwitch());
+      type("Without suggestions");
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(2));
+      expect(sentSuggestions(1)).toBe(false);
+    });
+
+    it("A5 with saved data blocked Suggestions starts on and turning it off still hides ghost cards with no error", async () => {
+      const working = globalThis.localStorage;
+      const refuse = () => {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      };
+      vi.stubGlobal("localStorage", { getItem: refuse, setItem: refuse, removeItem: refuse, clear: refuse, key: refuse });
+      try {
+        await start();
+        expect(isOn()).toBe(true);
+        expect(ghostCards()).toHaveLength(3);
+        fireEvent.click(suggestionsSwitch());
+        expect(isOn()).toBe(false);
+        expect(ghostCards()).toHaveLength(0);
+        await open("Side chat A", "inside Side chat A");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(ghostCards()).toHaveLength(0);
+        expectNoError();
+      } finally {
+        vi.stubGlobal("localStorage", working);
+      }
+    });
+
+    it("A6 at phone width the Suggestions switch is in the header and turning it off hides the ghost cards", async () => {
+      const originalMatch = window.matchMedia;
+      const originalWidth = window.innerWidth;
+      window.matchMedia = ((query: string) => ({
+        matches: query === "(max-width: 767px)",
+        media: query,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+        dispatchEvent: () => false,
+        onchange: null,
+      })) as unknown as typeof window.matchMedia;
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+      try {
+        await start();
+        const header = document.querySelector("header")!;
+        expect(within(header).getByRole("switch", { name: "Show suggested side chats" })).toBeTruthy();
+        expect(ghostCards()).toHaveLength(3);
+        fireEvent.click(suggestionsSwitch());
+        expect(ghostCards()).toHaveLength(0);
+        expect(realBoxes()).toEqual(["center", "ta", "tb"]);
+      } finally {
+        window.matchMedia = originalMatch;
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+      }
+    });
+  });
 });
