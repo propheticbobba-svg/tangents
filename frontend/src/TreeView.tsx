@@ -106,6 +106,24 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
+/** Below md the tree stacks under the chat inside a scrolling page. */
+export const STACKED_QUERY = "(max-width: 767px)";
+
+function useStacked(): boolean {
+  const [stacked, setStacked] = useState(
+    () => typeof window !== "undefined" && !!window.matchMedia?.(STACKED_QUERY)?.matches,
+  );
+  useEffect(() => {
+    const query = window.matchMedia?.(STACKED_QUERY);
+    if (!query) return;
+    const update = () => setStacked(query.matches);
+    update();
+    query.addEventListener?.("change", update);
+    return () => query.removeEventListener?.("change", update);
+  }, []);
+  return stacked;
+}
+
 const EDGE_STYLE = { stroke: "color-mix(in srgb, var(--muted) 45%, transparent)", strokeWidth: 1.5 };
 const ACTIVE_EDGE_STYLE = { stroke: "var(--accent)", strokeWidth: 2 };
 const GHOST_EDGE_STYLE = {
@@ -479,6 +497,7 @@ function Canvas({
   onDeleteRef.current = onDelete;
   const [fontsReady, setFontsReady] = useState(() => document.fonts?.status === "loaded");
   const reducedMotion = usePrefersReducedMotion();
+  const stacked = useStacked();
   // The same ghosts in a new array (a parent re-render) must not re-layout the tree.
   const ghostKey = ghosts.map((ghost) => `${ghost.id}\u0000${ghost.text}`).join("\u0001");
   const ghostsRef = useRef(ghosts);
@@ -635,7 +654,12 @@ function Canvas({
       nodesDraggable={false}
       nodesConnectable={false}
       elementsSelectable={false}
-      panOnScroll
+      // When the tree is stacked under the chat (phone width), the mouse wheel
+      // scrolls the page instead of panning the cards out of view; drag still pans.
+      panOnScroll={!stacked}
+      zoomOnScroll={!stacked}
+      preventScrolling={!stacked}
+      data-stacked={stacked ? "true" : undefined}
       onNodeClick={(_, node) => {
         // A ghost card's own button handles its click.
         if (!disabled && node.type !== "ghost") onSelect(node.id);

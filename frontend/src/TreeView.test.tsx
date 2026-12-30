@@ -756,6 +756,44 @@ describe("TreeView ghost cards", () => {
     if (flow.setCenter.mock.calls.length) expectActiveInside("new1", PHONE);
   });
 
+  it("A9 at phone width the mouse wheel scrolls the page instead of panning the cards away", async () => {
+    const original = window.matchMedia;
+    const stub = (stacked: boolean) =>
+      ((query: string) => ({
+        matches: query.includes("max-width") ? stacked : false,
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+    const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
+    const wheel = () => {
+      const pane = document.querySelector(".react-flow__pane") ?? document.querySelector(".react-flow__renderer")!;
+      const event = new WheelEvent("wheel", { deltaY: 300, bubbles: true, cancelable: true });
+      pane.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    try {
+      for (const stacked of [true, false]) {
+        window.matchMedia = stub(stacked);
+        setup(stacked ? PHONE : DESKTOP);
+        const { unmount } = render(<TreeView {...base} threads={small} activeThreadId="center" ghosts={GHOSTS} />);
+        await waitFor(() => expect(flow.setCenter.mock.calls.length + flow.fitView.mock.calls.length).toBeGreaterThan(0));
+        const wrapper = document.querySelector<HTMLElement>(".react-flow")!;
+        expect(wrapper.dataset.stacked).toBe(stacked ? "true" : undefined);
+        // Stacked under the chat, the wheel is left to the page; side by side it pans the tree.
+        expect(wheel()).toBe(!stacked);
+        expect(ghostButtons()).toHaveLength(3);
+        unmount();
+      }
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+
   it("A9 at phone width the open box stays inside the panel with ghost cards", async () => {
     setup(PHONE);
     const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
