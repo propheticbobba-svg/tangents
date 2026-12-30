@@ -9,6 +9,7 @@ import {
   getTree,
   listConversations,
   listDocuments,
+  markSuggestionUsed,
   setBookmark,
   setFavorite,
   streamMessage,
@@ -48,10 +49,15 @@ import {
   type SearchResult,
   type DocumentInfo,
   type StreamingTurn,
+  type Suggestion,
   type Thread,
   type ThreadView,
   type Tree,
 } from "./types";
+
+type GhostSet = { threadId: string; messageId: string; suggestions: Suggestion[] };
+
+const MAX_GHOSTS = 3;
 
 function subtreeIds(threads: Thread[], rootId: string): Set<string> {
   const ids = new Set<string>([rootId]);
@@ -102,6 +108,13 @@ export function App() {
   const [streaming, setStreaming] = useState<StreamingTurn | null>(null);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Ghost cards: hidden from a send's start until its reply is done (or the send fails).
+  const [replyPending, setReplyPending] = useState(false);
+  // A finished reply's suggestions, from the `done` event, before its messages are re-fetched.
+  const [doneGhosts, setDoneGhosts] = useState<GhostSet | null>(null);
+  // Suggestions turned into side chats this session (also deleted on the server).
+  const [usedSuggestions, setUsedSuggestions] = useState<ReadonlySet<string>>(() => new Set());
+  const ghostBusy = useRef(false);
   const [booting, setBooting] = useState(true);
   const [jump, setJump] = useState<{ messageId: string; nonce: number } | null>(null);
   const [model, setModel] = useState<ModelId>(loadModel);
@@ -446,9 +459,30 @@ export function App() {
   })();
   const draftThreadIds = useMemo(() => new Set(draftKey ? draftKey.split("\n") : []), [draftKey]);
 
+  // Ghost cards for the open branch's latest reply. Tied to the branch whose
+  // messages are on screen, so a quick switch never shows one branch's under another.
+  const ghosts = useMemo<GhostSet | null>(() => {
+    if (replyPending || !threadId || !view || view.thread.id !== threadId) return null;
+    let source: GhostSet | null = null;
+    if (
+      doneGhosts &&
+      doneGhosts.threadId === threadId &&
+      !view.messages.some((message) => message.id === doneGhosts.messageId)
+    ) {
+      source = doneGhosts;
+    } else {
+      const latest = [...view.messages].reverse().find((message) => message.role === "assistant");
+      if (latest) source = { threadId, messageId: latest.id, suggestions: latest.suggestions ?? [] };
+    }
+    if (!source) return null;
+    const suggestions = source.suggestions.filter((item) => !usedSuggestions.has(item.id)).slice(0, MAX_GHOSTS);
+    return suggestions.length ? { ...source, suggestions } : null;
+  }, [replyPending, threadId, view, doneGhosts, usedSuggestions]);
+
   async function send(targetConversationId: string, targetThreadId: string, content: string, restore?: Draft) {
     setMenuOpen(false);
     setSending(true);
+    setReplyPending(true);
     setError(null);
     // The box empties now; the saved draft goes once the server accepts the message.
     const open = shownRef.current;
@@ -535,8 +569,17 @@ export function App() {
               ],
             },
           );
+        } else if (event.event === "done") {
+          // The new reply's ghost cards show now, without waiting for a re-fetch.
+          setDoneGhosts({
+            threadId: targetThreadId,
+            messageId: event.data.id,
+            suggestions: event.data.suggestions ?? [],
+          });
+          setReplyPending(false);
         } else if (event.event === "error") {
           failed = true;
+          setReplyPending(false);
           setError(event.data.error);
           giveBack();
           setStreaming(null);
@@ -550,6 +593,7 @@ export function App() {
       if (failed) giveBack();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not send");
+      setReplyPending(false);
       giveBack();
       try {
         const fresh = await getMessages(targetThreadId);
@@ -560,15 +604,23 @@ export function App() {
     } finally {
       setStreaming(null);
       setSending(false);
+      setReplyPending(false);
     }
   }
 
-  async function forkFrom(messageId: string, mode: "open" | "quote" | "explain", selection?: string) {
-    if (sending || !conversationId) return;
+  /** Forks a side chat from a message and opens it; true once the side chat exists. */
+  async function forkFrom(
+    messageId: string,
+    mode: "open" | "quote" | "explain" | "prefill",
+    selection?: string,
+  ): Promise<boolean> {
+    if (sending || !conversationId) return false;
     setSending(true);
     let handedOff = false;
+    let created = false;
     try {
       const thread = await createThread(messageId);
+      created = true;
       const nextTree = await getTree(conversationId);
       const seq = ++navSeq.current;
       setTree(nextTree);
@@ -577,6 +629,10 @@ export function App() {
       if (mode === "quote" && selection) {
         branchState.setDraft(conversationId, thread.id, textDraft(quoteText(selection)));
       }
+      // A suggested question is the new branch's unsent draft, the same way.
+      if (mode === "prefill" && selection) {
+        branchState.setDraft(conversationId, thread.id, textDraft(selection));
+      }
       showBranch(conversationId, thread.id);
       const nextView = await getMessages(thread.id);
       if (seq === navSeq.current) setView(nextView);
@@ -584,13 +640,31 @@ export function App() {
       if (mode === "explain" && selection) {
         handedOff = true;
         await send(conversationId, thread.id, `${quoteText(selection)}Explain this.`);
-        return;
+        return true;
       }
-      if (mode === "quote" && selection) setPrefillKey((value) => value + 1);
+      if ((mode === "quote" || mode === "prefill") && selection) setPrefillKey((value) => value + 1);
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not fork");
+      return created;
     } finally {
       if (!handedOff) setSending(false);
+    }
+  }
+
+  /** Turns a ghost card into a real side chat with its question as the unsent draft. */
+  async function openGhost(suggestion: Suggestion) {
+    // A second click while the first is in flight must not make a second side chat.
+    if (ghostBusy.current || sending || !ghosts) return;
+    const from = ghosts.messageId;
+    ghostBusy.current = true;
+    try {
+      if (!(await forkFrom(from, "prefill", suggestion.text))) return;
+      setUsedSuggestions((used) => new Set(used).add(suggestion.id));
+      // Hidden here already; if marking fails it only comes back after a reload.
+      void markSuggestionUsed(suggestion.id).catch(() => undefined);
+    } finally {
+      ghostBusy.current = false;
     }
   }
 
@@ -867,6 +941,8 @@ export function App() {
                 disabled={sending}
                 colorMode={resolved}
                 draftThreadIds={draftThreadIds}
+                ghosts={ghosts?.suggestions}
+                onGhost={(suggestion) => void openGhost(suggestion)}
               />
             </div>
           </aside>

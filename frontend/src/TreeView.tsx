@@ -15,7 +15,7 @@ import {
   type Node,
   type NodeProps,
 } from "@xyflow/react";
-import type { Thread } from "./types";
+import type { Suggestion, Thread } from "./types";
 
 const NODE_H = 72;
 const GAP_X = 36;
@@ -62,6 +62,26 @@ type ThreadNodeData = ThreadCard & {
   onDelete: (threadId: string) => void;
 };
 
+type GhostCard = { suggestion: Suggestion; short: string };
+
+export const GHOST_KIND = "Suggested";
+const GHOST_MAX = 40;
+const GHOST_PREFIX = "ghost:";
+// The slot the stacked ghost cards take among the open box's children.
+const GHOST_COLUMN = "ghost-column";
+// A ghost card is a fixed size: the caption and up to two lines of question
+// (py-2.5, a 12px caption line, two 20px lines, the border, and a little room).
+const GHOST_W = 216;
+const GHOST_H = 84;
+const GHOST_GAP = 12;
+
+/** A suggestion's question as its card shows it: cut with "…" past about 40 characters. */
+export function shortQuestion(text: string): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= GHOST_MAX) return flat;
+  return `${flat.slice(0, GHOST_MAX).trimEnd()}…`;
+}
+
 function childrenOf(threads: Thread[], parentId: string | null): Thread[] {
   return threads
     .filter((thread) => thread.parent_thread_id === parentId)
@@ -86,14 +106,38 @@ function usePrefersReducedMotion(): boolean {
   return reduced;
 }
 
+/** Below md the tree stacks under the chat inside a scrolling page. */
+export const STACKED_QUERY = "(max-width: 767px)";
+
+function useStacked(): boolean {
+  const [stacked, setStacked] = useState(
+    () => typeof window !== "undefined" && !!window.matchMedia?.(STACKED_QUERY)?.matches,
+  );
+  useEffect(() => {
+    const query = window.matchMedia?.(STACKED_QUERY);
+    if (!query) return;
+    const update = () => setStacked(query.matches);
+    update();
+    query.addEventListener?.("change", update);
+    return () => query.removeEventListener?.("change", update);
+  }, []);
+  return stacked;
+}
+
 const EDGE_STYLE = { stroke: "color-mix(in srgb, var(--muted) 45%, transparent)", strokeWidth: 1.5 };
 const ACTIVE_EDGE_STYLE = { stroke: "var(--accent)", strokeWidth: 2 };
+const GHOST_EDGE_STYLE = {
+  stroke: "color-mix(in srgb, var(--muted) 40%, transparent)",
+  strokeWidth: 1.25,
+  strokeDasharray: "4 4",
+};
 
 function layout(
   threads: Thread[],
   activeThreadId: string | null,
   reducedMotion: boolean,
-): { nodes: Node<ThreadCard>[]; edges: Edge[] } {
+  ghosts: Suggestion[] = [],
+): { nodes: Node<ThreadCard | GhostCard>[]; edges: Edge[] } {
   const root = threads.find((thread) => thread.parent_thread_id === null);
   if (!root) return { nodes: [], edges: [] };
 
@@ -102,27 +146,71 @@ function layout(
     const kind = thread.parent_thread_id ? "Side node" : "Center";
     cards.set(thread.id, cardWidth(thread.title, kind));
   }
+  // Ghost cards hang under the open branch's box, after its real side chats, in
+  // one stacked column (so three fit a narrow tree panel). The column takes part
+  // in the layout like any other child, so nothing overlaps.
+  const ghostData = new Map<string, GhostCard>();
+  const ghostHost = activeThreadId && cards.has(activeThreadId) && ghosts.length > 0 ? activeThreadId : null;
+  const ghostIds = ghostHost
+    ? ghosts.map((suggestion) => {
+        const id = `${GHOST_PREFIX}${suggestion.id}`;
+        ghostData.set(id, { suggestion, short: shortQuestion(suggestion.text) });
+        return id;
+      })
+    : [];
+  if (ghostHost) cards.set(GHOST_COLUMN, GHOST_W);
+  function childIds(id: string): string[] {
+    const real = childrenOf(threads, id).map((kid) => kid.id);
+    return id === ghostHost ? [...real, GHOST_COLUMN] : real;
+  }
 
   const widths = new Map<string, number>();
   function measure(id: string): number {
     const own = cards.get(id) ?? cardWidth("", "Center");
-    const kids = childrenOf(threads, id);
+    const kids = childIds(id);
     if (kids.length === 0) {
       widths.set(id, own);
       return own;
     }
-    const total = kids.reduce((sum, kid, index) => sum + measure(kid.id) + (index ? GAP_X : 0), 0);
+    const total = kids.reduce((sum, kid, index) => sum + measure(kid) + (index ? GAP_X : 0), 0);
     const width = Math.max(own, total);
     widths.set(id, width);
     return width;
   }
   measure(root.id);
 
-  const nodes: Node<ThreadCard>[] = [];
+  const nodes: Node<ThreadCard | GhostCard>[] = [];
   const edges: Edge[] = [];
+  const byId = new Map(threads.map((thread) => [thread.id, thread]));
+
+  function placeGhosts(host: string, left: number, top: number) {
+    ghostIds.forEach((id, index) => {
+      nodes.push({
+        id,
+        type: "ghost",
+        position: { x: left, y: top + index * (GHOST_H + GHOST_GAP) },
+        draggable: false,
+        connectable: false,
+        selectable: false,
+        style: { width: GHOST_W, height: GHOST_H },
+        initialWidth: GHOST_W,
+        initialHeight: GHOST_H,
+        data: ghostData.get(id)!,
+      });
+      // The first hangs from the open box; each next one from the one above it.
+      const source = index === 0 ? host : ghostIds[index - 1]!;
+      edges.push({
+        id: `${source}-${id}`,
+        source,
+        target: id,
+        type: "smoothstep",
+        style: GHOST_EDGE_STYLE,
+      });
+    });
+  }
 
   function place(thread: Thread, left: number, top: number) {
-    const kids = childrenOf(threads, thread.id);
+    const kids = childIds(thread.id);
     const subtree = widths.get(thread.id) ?? cards.get(thread.id) ?? 0;
     const card = cards.get(thread.id) ?? subtree;
     nodes.push({
@@ -133,6 +221,10 @@ function layout(
       connectable: false,
       className: "hover:!z-50",
       style: { width: card, overflow: "visible" },
+      // Known sizes for a fit that runs before React Flow has measured the cards
+      // (right after the tree changes), so it never aims at an empty spot.
+      initialWidth: card,
+      initialHeight: CARD_H,
       data: {
         title: thread.title,
         kind: thread.parent_thread_id ? "Side node" : "Center",
@@ -143,20 +235,26 @@ function layout(
         isCenter: thread.parent_thread_id === null,
       },
     });
-    const kidsWidth = kids.reduce((sum, kid, index) => sum + (widths.get(kid.id) ?? 0) + (index ? GAP_X : 0), 0);
+    const kidsWidth = kids.reduce((sum, kid, index) => sum + (widths.get(kid) ?? 0) + (index ? GAP_X : 0), 0);
     let cursor = left + (subtree - kidsWidth) / 2;
-    for (const kid of kids) {
-      const intoActive = kid.id === activeThreadId;
+    for (const kidId of kids) {
+      const kid = byId.get(kidId);
+      if (!kid) {
+        placeGhosts(thread.id, cursor, top + NODE_H + GAP_Y);
+        cursor += GHOST_W + GAP_X;
+        continue;
+      }
+      const intoActive = kidId === activeThreadId;
       edges.push({
-        id: `${thread.id}-${kid.id}`,
+        id: `${thread.id}-${kidId}`,
         source: thread.id,
-        target: kid.id,
+        target: kidId,
         type: "smoothstep",
         animated: intoActive && !reducedMotion,
         style: intoActive ? ACTIVE_EDGE_STYLE : EDGE_STYLE,
       });
       place(kid, cursor, top + NODE_H + GAP_Y);
-      cursor += (widths.get(kid.id) ?? 0) + GAP_X;
+      cursor += (widths.get(kidId) ?? 0) + GAP_X;
     }
   }
 
@@ -186,14 +284,18 @@ const CARD_H = 60;
 type Box = { x: number; y: number; width: number; height: number };
 type Size = { width: number; height: number };
 type ViewportLike = { x: number; y: number; zoom: number };
-type LaidOutNode = Pick<Node, "id" | "position" | "style">;
+type LaidOutNode = Pick<Node, "id" | "position" | "style"> & { type?: string };
 type LaidOutEdge = Pick<Edge, "source" | "target">;
 
-export type ViewPlan = { kind: "fit" } | { kind: "center"; x: number; y: number; zoom: number };
+export type ViewPlan =
+  | { kind: "fit" }
+  // `keep` is what must stay in view: the open box, with its ghost cards when they fit.
+  | { kind: "center"; x: number; y: number; zoom: number; keep: Box };
 
 function boxOf(node: LaidOutNode): Box {
   const width = typeof node.style?.width === "number" ? node.style.width : 0;
-  return { x: node.position.x, y: node.position.y, width, height: CARD_H };
+  const height = typeof node.style?.height === "number" ? node.style.height : CARD_H;
+  return { x: node.position.x, y: node.position.y, width, height };
 }
 
 function boundsOf(boxes: Box[]): Box {
@@ -236,29 +338,51 @@ export function planView(
   );
   const parentId = edges.find((edge) => edge.target === active.id)?.source;
   const parent = parentId ? byId.get(parentId) : undefined;
-  let focus = activeBox;
-  if (parent) {
-    const both = boundsOf([activeBox, boxOf(parent)]);
-    if (both.width * zoom <= roomX && both.height * zoom <= roomY) focus = both;
-  }
+  const fits = (box: Box) => box.width * zoom <= roomX && box.height * zoom <= roomY;
+  // Ghost cards only ever hang under the open box.
+  const ghosts = nodes.filter((node) => node.type === "ghost").map(boxOf);
+  const withGhosts = ghosts.length ? boundsOf([activeBox, ...ghosts]) : null;
+  const keep = withGhosts && fits(withGhosts) ? withGhosts : activeBox;
+  // Best first: with the parent too, then what must stay in view on its own.
+  const candidates: Box[] = [];
+  if (parent) candidates.push(boundsOf([keep, boxOf(parent)]));
+  candidates.push(keep);
+  const focus = candidates.find(fits) ?? activeBox;
   const tree = boundsOf(nodes.map(boxOf));
+  // A tree that only misses the fit's wide padding (a few ghost cards on a
+  // narrow panel) is shown whole, edge margin only, if that stays readable.
+  const wholeZoom = Math.min(READABLE_ZOOM, roomX / Math.max(tree.width, 1), roomY / Math.max(tree.height, 1));
+  if (wholeZoom >= FIT_FLOOR) {
+    return {
+      kind: "center",
+      x: tree.x + tree.width / 2,
+      y: tree.y + tree.height / 2,
+      zoom: wholeZoom,
+      keep,
+    };
+  }
   const centreOn = tree.height * zoom <= roomY ? tree : focus;
   return {
     kind: "center",
     x: focus.x + focus.width / 2,
     y: centreOn.y + centreOn.height / 2,
     zoom,
+    keep,
   };
 }
 
-/** Whether a node's card is fully inside the pane under this viewport. */
-export function isNodeInView(node: LaidOutNode, viewport: ViewportLike, pane: Size): boolean {
-  const box = boxOf(node);
+/** Whether a box is fully inside the pane under this viewport. */
+function isBoxInView(box: Box, viewport: ViewportLike, pane: Size): boolean {
   const left = box.x * viewport.zoom + viewport.x;
   const top = box.y * viewport.zoom + viewport.y;
   const right = left + box.width * viewport.zoom;
   const bottom = top + box.height * viewport.zoom;
   return left >= 0 && top >= 0 && right <= pane.width && bottom <= pane.height;
+}
+
+/** Whether a node's card is fully inside the pane under this viewport. */
+export function isNodeInView(node: LaidOutNode, viewport: ViewportLike, pane: Size): boolean {
+  return isBoxInView(boxOf(node), viewport, pane);
 }
 
 function handleClass(active: boolean): string {
@@ -316,7 +440,39 @@ function ThreadNode({ id, data }: NodeProps<Node<ThreadNodeData>>) {
   );
 }
 
-const nodeTypes = { thread: ThreadNode };
+type GhostActions = { onGhost: (suggestion: Suggestion) => void; disabled: boolean };
+const NO_GHOST_ACTIONS: GhostActions = { onGhost: () => undefined, disabled: true };
+// Like DraftsContext: the click handler stays out of node data, so a new
+// function each render can't re-layout the tree.
+const GhostContext = createContext<GhostActions>(NO_GHOST_ACTIONS);
+
+const GHOST_HANDLE = "!h-[5px] !w-[5px] !min-h-0 !min-w-0 !border-0 !bg-transparent";
+
+/** A suggested side chat: only on screen; nothing is created until it is clicked. */
+function GhostNode({ data }: NodeProps<Node<GhostCard>>) {
+  const { onGhost, disabled } = useContext(GhostContext);
+  const question = data.suggestion.text;
+  return (
+    <button
+      type="button"
+      title={question}
+      aria-label={`Suggested side chat: ${question}`}
+      disabled={disabled}
+      className="ghost-card nodrag nopan relative block h-full w-full overflow-hidden rounded-2xl px-3.5 py-2.5 text-left"
+      onClick={(event) => {
+        event.stopPropagation();
+        onGhost(data.suggestion);
+      }}
+    >
+      <Handle type="target" position={Position.Top} className={GHOST_HANDLE} />
+      <div className="label whitespace-nowrap">{GHOST_KIND}</div>
+      <div className="ghost-question text-sm font-semibold leading-5">{data.short}</div>
+      <Handle type="source" position={Position.Bottom} className={GHOST_HANDLE} />
+    </button>
+  );
+}
+
+const nodeTypes = { thread: ThreadNode, ghost: GhostNode };
 
 function Canvas({
   threads,
@@ -325,6 +481,7 @@ function Canvas({
   onDelete,
   disabled,
   colorMode,
+  ghosts,
 }: {
   threads: Thread[];
   activeThreadId: string | null;
@@ -332,6 +489,7 @@ function Canvas({
   onDelete: (threadId: string) => void;
   disabled: boolean;
   colorMode: "light" | "dark";
+  ghosts: Suggestion[];
 }) {
   const { fitView, setCenter, getViewport } = useReactFlow();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -339,9 +497,14 @@ function Canvas({
   onDeleteRef.current = onDelete;
   const [fontsReady, setFontsReady] = useState(() => document.fonts?.status === "loaded");
   const reducedMotion = usePrefersReducedMotion();
+  const stacked = useStacked();
+  // The same ghosts in a new array (a parent re-render) must not re-layout the tree.
+  const ghostKey = ghosts.map((ghost) => `${ghost.id}\u0000${ghost.text}`).join("\u0001");
+  const ghostsRef = useRef(ghosts);
+  ghostsRef.current = ghosts;
   const graph = useMemo(
-    () => layout(threads, activeThreadId, reducedMotion),
-    [threads, activeThreadId, reducedMotion, fontsReady],
+    () => layout(threads, activeThreadId, reducedMotion, ghostsRef.current),
+    [threads, activeThreadId, reducedMotion, fontsReady, ghostKey],
   );
   // onDelete stays out of this memo. A new function each render would replace the
   // nodes prop, and React Flow then forgets the measured size of every card.
@@ -379,7 +542,14 @@ function Canvas({
   paneRef.current = { width: paneWidth, height: paneHeight };
   // What the view was last placed for, so a re-render that changes nothing about
   // the open branch (a refetch, a draft dot) leaves a hand pan alone.
-  const placedRef = useRef<{ root: string; active: string | null; x: number; y: number; big: boolean } | null>(null);
+  const placedRef = useRef<{
+    root: string;
+    active: string | null;
+    x: number;
+    y: number;
+    big: boolean;
+    ghosts: string;
+  } | null>(null);
   // Where the last centring is heading, while it animates: getViewport() would
   // give a point part-way there.
   const targetRef = useRef<{ viewport: ViewportLike; until: number } | null>(null);
@@ -393,7 +563,7 @@ function Canvas({
       const { nodes: laidOut, edges } = graphRef.current;
       const pane = paneRef.current;
       if (pane.width === 0 || pane.height === 0 || laidOut.length === 0) {
-        void fitView({ padding: FIT_PADDING, maxZoom: 1, duration });
+        void fitView({ padding: FIT_PADDING, maxZoom: 1, duration, includeHiddenNodes: true });
         return;
       }
       if (!store.getState().panZoom) {
@@ -411,25 +581,33 @@ function Canvas({
         x: active.position.x,
         y: active.position.y,
         big: plan.kind === "center",
+        ghosts: laidOut
+          .filter((node) => node.type === "ghost")
+          .map((node) => node.id)
+          .join(","),
       };
       placedRef.current = current;
       if (plan.kind === "fit") {
         targetRef.current = null;
-        void fitView({ padding: FIT_PADDING, maxZoom: 1, duration });
+        void fitView({ padding: FIT_PADDING, maxZoom: 1, duration, includeHiddenNodes: true });
         return;
       }
       // React Flow runs a fit at the next card measurement (fonts loading, say),
       // not straight away. Drop any still waiting so it can't undo this view.
       if (store.getState().fitViewQueued) store.setState({ fitViewQueued: false, fitViewOptions: undefined });
       const fresh = !previous || previous.root !== current.root || !previous.big;
+      // Ghost cards appearing or going under the open box count as a change to it.
       const openBranchMoved =
         !!previous &&
-        (previous.active !== current.active || previous.x !== current.x || previous.y !== current.y);
+        (previous.active !== current.active ||
+          previous.x !== current.x ||
+          previous.y !== current.y ||
+          previous.ghosts !== current.ghosts);
       if (!fresh && !openBranchMoved && !paneChanged) return;
       const target = targetRef.current;
       const now = performance.now();
       const viewport = target && now < target.until ? target.viewport : getViewport();
-      if (!fresh && isNodeInView(active, viewport, pane)) return;
+      if (!fresh && isBoxInView(plan.keep, viewport, pane)) return;
       const ms = reducedMotion ? 0 : duration;
       targetRef.current = {
         viewport: { x: pane.width / 2 - plan.x * plan.zoom, y: pane.height / 2 - plan.y * plan.zoom, zoom: plan.zoom },
@@ -476,9 +654,15 @@ function Canvas({
       nodesDraggable={false}
       nodesConnectable={false}
       elementsSelectable={false}
-      panOnScroll
+      // When the tree is stacked under the chat (phone width), the mouse wheel
+      // scrolls the page instead of panning the cards out of view; drag still pans.
+      panOnScroll={!stacked}
+      zoomOnScroll={!stacked}
+      preventScrolling={!stacked}
+      data-stacked={stacked ? "true" : undefined}
       onNodeClick={(_, node) => {
-        if (!disabled) onSelect(node.id);
+        // A ghost card's own button handles its click.
+        if (!disabled && node.type !== "ghost") onSelect(node.id);
       }}
       proOptions={{ hideAttribution: false }}
     >
@@ -497,15 +681,28 @@ export function TreeView(props: {
   colorMode: "light" | "dark";
   /** Branches with an unsent draft. Pass a new set only when membership changes. */
   draftThreadIds?: ReadonlySet<string>;
+  /** Suggested side chats for the open branch's latest reply, drawn as ghost cards under its box. */
+  ghosts?: Suggestion[];
+  onGhost?: (suggestion: Suggestion) => void;
 }) {
-  const { draftThreadIds = NO_DRAFTS, ...canvas } = props;
+  const { draftThreadIds = NO_DRAFTS, ghosts = NO_GHOSTS, onGhost, ...canvas } = props;
+  const onGhostRef = useRef(onGhost);
+  onGhostRef.current = onGhost;
+  const ghostActions = useMemo<GhostActions>(
+    () => ({ onGhost: (suggestion) => onGhostRef.current?.(suggestion), disabled: props.disabled }),
+    [props.disabled],
+  );
   return (
     <div className={`h-full ${props.disabled ? "pointer-events-none opacity-60" : ""}`}>
       <DraftsContext.Provider value={draftThreadIds}>
-        <ReactFlowProvider>
-          <Canvas {...canvas} />
-        </ReactFlowProvider>
+        <GhostContext.Provider value={ghostActions}>
+          <ReactFlowProvider>
+            <Canvas {...canvas} ghosts={ghosts} />
+          </ReactFlowProvider>
+        </GhostContext.Provider>
       </DraftsContext.Provider>
     </div>
   );
 }
+
+const NO_GHOSTS: Suggestion[] = [];

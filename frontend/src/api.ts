@@ -163,6 +163,12 @@ export function createThread(forkMessageId: string): Promise<Thread> {
   });
 }
 
+/** Marks a suggested side chat used, so it is not offered again. */
+export async function markSuggestionUsed(id: string): Promise<void> {
+  const response = await fetch(`/api/suggestions/${id}`, { method: "DELETE" });
+  if (!response.ok) throw new Error(await errorMessage(response));
+}
+
 function parseSse(block: string): ChatEvent | null {
   let event = "message";
   const dataLines: string[] = [];

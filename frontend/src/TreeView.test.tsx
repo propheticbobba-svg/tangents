@@ -471,3 +471,337 @@ describe("TreeView view placement", () => {
     expectInside(rectUnder("s04", viewportAfter(call, pane)), pane);
   });
 });
+
+describe("TreeView ghost cards", () => {
+  const GHOSTS = [
+    { id: "g1", text: "Why does a sourdough starter need feeding every single day?" },
+    { id: "g2", text: "What flour works best?" },
+    { id: "g3", text: "How warm should the kitchen be?" },
+  ];
+  const small: Thread[] = [
+    thread({ id: "center", title: "Center" }),
+    thread({ id: "a", parent_thread_id: "center", title: "Sample side chat A", created_at: "2026-01-01T00:01:00Z" }),
+    thread({ id: "b", parent_thread_id: "a", title: "Sample side chat B", created_at: "2026-01-01T00:02:00Z" }),
+  ];
+  // A tree too wide to fit at a readable size: 16 side chats under the main chat.
+  const big: Thread[] = [
+    thread({ id: "center", title: "Center" }),
+    ...Array.from({ length: 16 }, (_, index) =>
+      thread({
+        id: `s${index}`,
+        parent_thread_id: "center",
+        title: `A fairly long side chat title number ${index}`,
+        created_at: `2026-01-01T00:${String(index + 1).padStart(2, "0")}:00Z`,
+      }),
+    ),
+  ];
+  const DESKTOP = { width: 380, height: 560 };
+  const PHONE = { width: 400, height: 480 };
+  type Pane = typeof DESKTOP;
+  type CenterCall = [number, number, { zoom: number }];
+
+  afterEach(() => {
+    flow.pane = null;
+  });
+
+  function setup(pane: Pane) {
+    flow.pane = pane;
+    flow.viewport = { x: 0, y: 0, zoom: 1 };
+    flow.fitView.mockClear();
+    flow.setCenter.mockClear();
+  }
+
+  const ghostButtons = () => Array.from(document.querySelectorAll<HTMLButtonElement>("button.ghost-card"));
+  const nodeOf = (id: string) => document.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`)!;
+  const allNodes = () => Array.from(document.querySelectorAll<HTMLElement>(".react-flow__node"));
+
+  /** A card's box in tree coordinates. */
+  function boxOf(node: HTMLElement) {
+    const match = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)/.exec(node.style.transform)!;
+    const x = Number(match[1]);
+    const y = Number(match[2]);
+    return { x, y, right: x + parseFloat(node.style.width), bottom: y + (parseFloat(node.style.height) || 60) };
+  }
+
+  function expectNoOverlap() {
+    const boxes = allNodes().map(boxOf);
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i]!;
+        const b = boxes[j]!;
+        const apart = a.right <= b.x || b.right <= a.x || a.bottom <= b.y || b.bottom <= a.y;
+        expect(apart).toBe(true);
+      }
+    }
+  }
+
+  /** Where the view is now: the last centring, or where it was left if none came since. */
+  let lastCall: unknown = null;
+  function viewportNow(pane: Pane) {
+    const call = flow.setCenter.mock.calls.at(-1) as unknown as CenterCall | undefined;
+    if (!call || call === lastCall) return flow.viewport;
+    lastCall = call;
+    const [x, y, { zoom }] = call;
+    return { x: pane.width / 2 - x * zoom, y: pane.height / 2 - y * zoom, zoom };
+  }
+
+  function expectInView(id: string, pane: Pane) {
+    const { x, y, zoom } = flow.viewport;
+    const box = boxOf(nodeOf(id));
+    expect(box.x * zoom + x).toBeGreaterThanOrEqual(0);
+    expect(box.y * zoom + y).toBeGreaterThanOrEqual(0);
+    expect(box.right * zoom + x).toBeLessThanOrEqual(pane.width);
+    expect(box.bottom * zoom + y).toBeLessThanOrEqual(pane.height);
+  }
+
+  function expectGhostsInside(pane: Pane) {
+    expect(ghostButtons().length).toBeGreaterThan(0);
+    for (const card of ghostButtons()) expectActiveInside(card.closest<HTMLElement>(".react-flow__node")!.dataset.id!, pane);
+  }
+
+  function expectActiveInside(id: string, pane: Pane) {
+    const [x, y, { zoom }] = flow.setCenter.mock.calls.at(-1) as unknown as CenterCall;
+    const viewport = { x: pane.width / 2 - x * zoom, y: pane.height / 2 - y * zoom };
+    const box = boxOf(nodeOf(id));
+    expect(box.x * zoom + viewport.x).toBeGreaterThanOrEqual(0);
+    expect(box.y * zoom + viewport.y).toBeGreaterThanOrEqual(0);
+    expect(box.right * zoom + viewport.x).toBeLessThanOrEqual(pane.width);
+    expect(box.bottom * zoom + viewport.y).toBeLessThanOrEqual(pane.height);
+  }
+
+  it("A1 shows up to three dashed 'Suggested' ghost cards under the open box, fainter than real boxes", () => {
+    const onGhost = vi.fn();
+    const onSelect = vi.fn();
+    renderTree({ threads: small, activeThreadId: "center", ghosts: GHOSTS, onGhost, onSelect });
+
+    const cards = ghostButtons();
+    expect(cards).toHaveLength(3);
+    const centerBox = boxOf(nodeOf("center"));
+    GHOSTS.forEach((ghost, index) => {
+      const card = cards[index]!;
+      expect(card.getAttribute("aria-label")).toBe(`Suggested side chat: ${ghost.text}`);
+      expect(card.title).toBe(ghost.text);
+      expect(within(card).getByText("Suggested")).toBeTruthy();
+      // Dashed, shadowless and faint come from .ghost-card, not the real card's look.
+      expect(card.className).not.toContain("shadow");
+      expect(card.closest(".react-flow__node")!.querySelector(".border-line")).toBeNull();
+      // Hanging under the open branch's box.
+      expect(boxOf(card.closest<HTMLElement>(".react-flow__node")!).y).toBeGreaterThan(centerBox.y);
+      // Reachable by keyboard.
+      expect(card.tabIndex).toBeGreaterThanOrEqual(0);
+      expect(card.disabled).toBe(false);
+    });
+    // A long question is cut with "…"; short ones are shown whole.
+    expect(cards[0]!.textContent).toContain("Why does a sourdough starter need feedin…");
+    expect(cards[0]!.textContent).not.toContain("every single day");
+    expect(cards[1]!.textContent).toContain("What flour works best?");
+    // Ghosts come after the real side chats.
+    expect(boxOf(nodeOf("ghost:g1")).x).toBeGreaterThan(boxOf(nodeOf("a")).x);
+
+    fireEvent.click(cards[1]!);
+    expect(onGhost).toHaveBeenCalledTimes(1);
+    expect(onGhost).toHaveBeenCalledWith(GHOSTS[1]);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("draws ghost cards only under the open branch", () => {
+    renderTree({ threads: small, activeThreadId: "a", ghosts: GHOSTS });
+    const aBox = boxOf(nodeOf("a"));
+    expect(ghostButtons()).toHaveLength(3);
+    for (const card of ghostButtons()) {
+      expect(boxOf(card.closest<HTMLElement>(".react-flow__node")!).y).toBeGreaterThan(aBox.y);
+    }
+  });
+
+  it("A6 ghost cards have no Delete button and no draft dot", () => {
+    renderTree({
+      threads: small,
+      activeThreadId: "center",
+      ghosts: GHOSTS,
+      draftThreadIds: new Set(["center", "a", "b", "ghost:g1", "ghost:g2", "ghost:g3", "g1", "g2", "g3"]),
+    });
+    expect(ghostButtons()).toHaveLength(3);
+    for (const card of ghostButtons()) {
+      const node = card.closest<HTMLElement>(".react-flow__node")!;
+      expect(node.querySelector('button[aria-label^="Delete"]')).toBeNull();
+      expect(node.querySelector('[aria-label="Unsent draft"]')).toBeNull();
+      expect(node.querySelector(".ring-2")).toBeNull();
+    }
+    // Real side chats keep theirs.
+    expect(deleteButton("Sample side chat A")).not.toBeNull();
+    expect(nodeOf("a").querySelector('[aria-label="Unsent draft"]')).not.toBeNull();
+  });
+
+  it("ghost cards are not clickable while a reply is streaming", () => {
+    renderTree({ threads: small, activeThreadId: "center", ghosts: GHOSTS, onGhost: vi.fn(), disabled: true });
+    expect(ghostButtons()).toHaveLength(3);
+    for (const card of ghostButtons()) expect(card.disabled).toBe(true);
+  });
+
+  it("A8 ghost cards never overlap real boxes or each other and the open box stays in view", async () => {
+    // A small tree that still fits whole with its ghosts is fitted whole, ghosts included.
+    const WIDE_PANE = { width: 1000, height: 700 };
+    setup(WIDE_PANE);
+    const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
+    const first = render(<TreeView {...base} threads={small} activeThreadId="a" />);
+    await waitFor(() => expect(flow.fitView).toHaveBeenCalled());
+    flow.fitView.mockClear();
+    first.rerender(<TreeView {...base} threads={small} activeThreadId="a" ghosts={GHOSTS} />);
+    await waitFor(() => expect(flow.fitView).toHaveBeenCalled());
+    expect(flow.setCenter).not.toHaveBeenCalled();
+    expect(ghostButtons()).toHaveLength(3);
+    expectNoOverlap();
+    first.unmount();
+
+    // In the tree panel beside the chat at 1280 px, the open box and all three
+    // ghost cards come into view at a readable size when the ghosts appear.
+    setup(DESKTOP);
+    const third = render(<TreeView {...base} threads={small} activeThreadId="a" />);
+    await waitFor(() => expect(flow.fitView).toHaveBeenCalled());
+    third.rerender(<TreeView {...base} threads={small} activeThreadId="a" ghosts={GHOSTS} />);
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    expect((flow.setCenter.mock.calls.at(-1) as unknown as CenterCall)[2].zoom).toBeGreaterThanOrEqual(0.8);
+    expectActiveInside("a", DESKTOP);
+    expectGhostsInside(DESKTOP);
+    expectNoOverlap();
+    third.unmount();
+
+    // A big tree stays readable and keeps the open box in view as ghosts appear and go,
+    // for a box with many side chats (ghosts far right) and for a leaf (ghosts beneath).
+    for (const open of ["center", "s5"]) {
+      setup(DESKTOP);
+      const second = render(<TreeView {...base} threads={big} activeThreadId={open} />);
+      await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+      // The user has not panned: the view is where the tree put it.
+      flow.viewport = viewportNow(DESKTOP);
+      second.rerender(<TreeView {...base} threads={big} activeThreadId={open} ghosts={GHOSTS} />);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(flow.fitView).not.toHaveBeenCalled();
+      for (const call of flow.setCenter.mock.calls as unknown as CenterCall[]) {
+        expect(call[2].zoom).toBeGreaterThanOrEqual(0.8);
+      }
+      flow.viewport = viewportNow(DESKTOP);
+      expectInView(open, DESKTOP);
+      if (open === "s5") for (const card of ghostButtons()) expectInView(card.closest<HTMLElement>(".react-flow__node")!.dataset.id!, DESKTOP);
+      expect(ghostButtons()).toHaveLength(3);
+      expectNoOverlap();
+
+      second.rerender(<TreeView {...base} threads={big} activeThreadId={open} />);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(ghostButtons()).toHaveLength(0);
+      flow.viewport = viewportNow(DESKTOP);
+      expectInView(open, DESKTOP);
+      second.unmount();
+    }
+  });
+
+  it("keeps a hand pan when the same ghost cards come in a new list", async () => {
+    setup(DESKTOP);
+    const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
+    const { rerender } = render(<TreeView {...base} threads={big} activeThreadId="s3" ghosts={GHOSTS} />);
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    flow.setCenter.mockClear();
+    flow.viewport = { x: -5000, y: 0, zoom: 0.8 };
+    rerender(<TreeView {...base} threads={big} activeThreadId="s3" ghosts={GHOSTS.map((ghost) => ({ ...ghost }))} />);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(flow.setCenter).not.toHaveBeenCalled();
+    expect(flow.fitView).not.toHaveBeenCalled();
+  });
+
+  it("A9 at phone width the long sample chat's tree shows whole with its ghost cards, nothing cut off", async () => {
+    // The long sample chat: side chats A, B and C in a chain under the main chat.
+    const chain: Thread[] = [
+      ...small,
+      thread({ id: "c", parent_thread_id: "b", title: "Sample side chat C", created_at: "2026-01-01T00:03:00Z" }),
+    ];
+    const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
+    for (const open of ["center", "a"]) {
+      setup(PHONE);
+      const { unmount } = render(<TreeView {...base} threads={chain} activeThreadId={open} ghosts={GHOSTS} />);
+      await waitFor(() => expect(flow.setCenter.mock.calls.length + flow.fitView.mock.calls.length).toBeGreaterThan(0));
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(flow.fitView).not.toHaveBeenCalled();
+      expect((flow.setCenter.mock.calls.at(-1) as unknown as CenterCall)[2].zoom).toBeGreaterThanOrEqual(0.8);
+      for (const node of allNodes()) expectActiveInside(node.dataset.id!, PHONE);
+      expect(ghostButtons()).toHaveLength(3);
+      expectNoOverlap();
+      unmount();
+    }
+  });
+
+  it("A9 after a ghost card becomes a side chat, the fit counts cards not yet measured", async () => {
+    // Clicking a ghost: a new side chat appears, opens, and the ghosts go, all at once.
+    setup(PHONE);
+    const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
+    const withNew = [
+      ...small,
+      thread({ id: "new1", parent_thread_id: "center", title: "New side chat", created_at: "2026-01-02T00:00:00Z" }),
+    ];
+    const { rerender } = render(<TreeView {...base} threads={small} activeThreadId="center" ghosts={GHOSTS} />);
+    await waitFor(() => expect(flow.setCenter.mock.calls.length + flow.fitView.mock.calls.length).toBeGreaterThan(0));
+    flow.fitView.mockClear();
+    flow.setCenter.mockClear();
+    rerender(<TreeView {...base} threads={withNew} activeThreadId="new1" />);
+    await waitFor(() => expect(flow.setCenter.mock.calls.length + flow.fitView.mock.calls.length).toBeGreaterThan(0));
+    for (const [options] of flow.fitView.mock.calls) {
+      expect(options).toMatchObject({ includeHiddenNodes: true });
+    }
+    // Every card carries its size, so a fit before measuring still frames the real tree.
+    const state = flow.store!.getState() as unknown as { nodes: { initialWidth?: number; initialHeight?: number }[] };
+    expect(state.nodes.length).toBe(withNew.length);
+    for (const node of state.nodes) {
+      expect(node.initialWidth).toBeGreaterThan(0);
+      expect(node.initialHeight).toBeGreaterThan(0);
+    }
+    if (flow.setCenter.mock.calls.length) expectActiveInside("new1", PHONE);
+  });
+
+  it("A9 at phone width the mouse wheel scrolls the page instead of panning the cards away", async () => {
+    const original = window.matchMedia;
+    const stub = (stacked: boolean) =>
+      ((query: string) => ({
+        matches: query.includes("max-width") ? stacked : false,
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+    const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
+    const wheel = () => {
+      const pane = document.querySelector(".react-flow__pane") ?? document.querySelector(".react-flow__renderer")!;
+      const event = new WheelEvent("wheel", { deltaY: 300, bubbles: true, cancelable: true });
+      pane.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    try {
+      for (const stacked of [true, false]) {
+        window.matchMedia = stub(stacked);
+        setup(stacked ? PHONE : DESKTOP);
+        const { unmount } = render(<TreeView {...base} threads={small} activeThreadId="center" ghosts={GHOSTS} />);
+        await waitFor(() => expect(flow.setCenter.mock.calls.length + flow.fitView.mock.calls.length).toBeGreaterThan(0));
+        const wrapper = document.querySelector<HTMLElement>(".react-flow")!;
+        expect(wrapper.dataset.stacked).toBe(stacked ? "true" : undefined);
+        // Stacked under the chat, the wheel is left to the page; side by side it pans the tree.
+        expect(wheel()).toBe(!stacked);
+        expect(ghostButtons()).toHaveLength(3);
+        unmount();
+      }
+    } finally {
+      window.matchMedia = original;
+    }
+  });
+
+  it("A9 at phone width the open box stays inside the panel with ghost cards", async () => {
+    setup(PHONE);
+    const base = { onSelect: vi.fn(), onDelete: vi.fn(), disabled: false, colorMode: "light" as const };
+    render(<TreeView {...base} threads={big} activeThreadId="s5" ghosts={GHOSTS} />);
+    await waitFor(() => expect(flow.setCenter).toHaveBeenCalled());
+    expect(ghostButtons()).toHaveLength(3);
+    expectActiveInside("s5", PHONE);
+    expectGhostsInside(PHONE);
+    expectNoOverlap();
+  });
+});
