@@ -42,7 +42,7 @@ cd backend && uv run python scripts/sample_chats.py
 # or, from the repo root: python3 backend/scripts/sample_chats.py
 ```
 
-It adds two chats named `[Sample] …`. The long one has a 44-message main chat and side chats nested three deep (A › B › C), 24 messages each, forked from assistant replies. Every message is numbered ("Sample reply 18 (Side chat B)"), and some replies hold a formula, a code block or a long paragraph. No API key is needed. Running it again replaces only its own samples (every id starts with `sample-`); other chats are never changed. The app never adds samples at start-up. Set `TANGENTS_DB` to fill a different database file.
+It adds two chats named `[Sample] …`. The long one has a 44-message main chat and side chats nested three deep (A › B › C), 24 messages each, forked from assistant replies. Every message is numbered ("Sample reply 18 (Side chat B)"), and some replies hold a formula, a code block or a long paragraph. No API key is needed. Running it again replaces only its own samples (every id starts with `sample-`); other chats are never changed. The long sample's main chat and side chat A each end in a reply with three suggested side chats ("Sample suggestion 1 …"); side chat B's latest reply has none. The app never adds samples at start-up. Set `TANGENTS_DB` to fill a different database file.
 
 ## Environment
 
@@ -94,6 +94,12 @@ Each node keeps a short sketch of the kind of work in it. After a successful rep
 
 The next turn in that conversation prepends a map of every node (title, sketch, and `Branched from:`) to the API copy of the new user message. Stored messages stay the parent-id path only. The map header tells the model to answer the last text block of that turn, which is the user's new message. Fork quotes stay on the tree hover. They are not copied into the map.
 
+## Suggested side chats
+
+After a successful reply that contains text, the same Haiku request that rewrites the node's sketch also returns 2 or 3 short questions you might ask as a side chat from that reply. No extra Claude request is made. The answer is the sketch paragraph, then a line `Side questions:`, then one `- ` line per question; only those lines count. Each question is one line, quotes stripped, at most 120 characters; empty and duplicate ones are dropped, and fewer than two usable means none are stored. A missing or malformed questions part still stores the sketch; a failed or cut-off call keeps the old sketch and stores no questions. Either way the turn is saved and no `error` is sent. Send `suggestions: false` with a turn to skip them (the sketch request then goes out exactly as before).
+
+Suggestions are kept in their own table, next to the reply. They are not threads or message content: the tree, `side_chat_count`, search, bookmark snippets, the learning map and later turns' context never include them. Only a thread's latest reply serves its suggestions; `DELETE /api/suggestions/{id}` marks one used. Deleting a side chat or a chat removes its suggestions.
+
 ## Dictation
 
 The mic beside Send records in the browser. Click once to listen, click again to stop. The server transcribes the clip locally with Parakeet TDT 0.6B v3 (`mlx-community/parakeet-tdt-0.6b-v3`) and appends the text to the composer. It is not sent until you press Enter or Send. The first transcription downloads the model (about 600 MB) into the Hugging Face cache; later clicks reuse it. Apple Silicon is required. Audio is not stored and is not sent to Anthropic.
@@ -129,6 +135,14 @@ messages (
   is_note INTEGER,                         -- older rows only; nothing new sets this
   usage TEXT                               -- JSON usage object, assistant rows only
 )
+
+suggestions (
+  id TEXT PRIMARY KEY,
+  message_id TEXT REFERENCES messages(id),  -- the assistant reply it was suggested from
+  ord INTEGER,                              -- order shown, from 0
+  text TEXT,                                -- one line, at most 120 characters
+  created_at TEXT
+)
 ```
 
 Within a thread, messages form a line. A new message's `parent_id` is the thread's latest message, or `fork_message_id` when a side node is still empty, or NULL for the first message of the center node.
@@ -148,12 +162,13 @@ Stored messages are not edited or deleted, except the user message of a turn tha
 | `GET` | `/api/search?q=` | | Messages (user and assistant text only; never thinking, document passages or web results) containing every word of `q`, any order, any case. Returns `{query, results, truncated, chats}`; up to 50 results, newest first, `truncated` true if more were cut. `chats` has one entry for every chat with a match (`conversation_id`, `conversation_name`, `total`, `latest_at`): `total` counts all of that chat's matches across its nodes, past the 50-result cap, and entries are ordered by `total` descending, ties newest match first. Each result: `conversation_id`, `conversation_name`, `thread_id`, `thread_title`, `is_side_node`, `message_id`, `role`, `created_at`, `snippet` (~160 characters around the first word). 400 if `q` is blank. |
 | `PATCH` | `/api/conversations/{id}` | `{goal?, favorite?}` | Sets the pinned goal and/or the favourite mark (`true`/`false` only). Each field only changes when sent. 404 for an unknown chat, 422 for an empty body or a bad value. |
 | `GET` | `/api/conversations/{id}/tree` | | `goal` plus every thread: `parent_thread_id`, `fork_message_id`, `title`, `fork_snippet` (~120 characters of the fork-point text), `fork_position` (0-based index of the fork message in the parent thread). |
-| `GET` | `/api/threads/{id}/messages` | | The thread's own messages, the fork-point message (`forked_from`), and `ancestry` from the center node to this thread. Each message has `bookmarked` (true/false). |
+| `GET` | `/api/threads/{id}/messages` | | The thread's own messages, the fork-point message (`forked_from`), and `ancestry` from the center node to this thread. Each message has `bookmarked` (true/false) and `suggestions` (`[{id, text}]` suggested side chats; only the thread's latest assistant reply has any, every other message and `forked_from` get `[]`). |
 | `PUT` | `/api/messages/{id}/bookmark` | | Bookmarks a message in any node. Doing it twice keeps one bookmark. Returns `{message_id, bookmarked: true}`; 404 for an unknown message. |
 | `DELETE` | `/api/messages/{id}/bookmark` | | Removes the bookmark. 204 even when there was none. Bookmarks also go when their message, node or chat is deleted. |
 | `GET` | `/api/conversations/{id}/bookmarks` | | The chat's bookmarks across its center and all side nodes, oldest message first. Each: `message_id`, `thread_id`, `thread_title`, `is_side_node`, `role`, `snippet` (~160 characters of visible text only), `created_at` (the message's time). 404 for an unknown chat. |
 | `POST` | `/api/threads` | `{fork_message_id}` | Creates a side node. The fork point must be an assistant message. |
-| `POST` | `/api/threads/{id}/messages` | `{content, model?, web?, docs?, effort?, extended_thinking?}` | SSE stream. Events: `user_message`, `thinking` (`{text}`), `delta` (`{text}`), `compaction` (`{content}`, when the API compacts), `web_activity`, `web_result`, `done` (the saved assistant message, including usage), `error`. `web` and `docs` default to false. `effort` is `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `POST` | `/api/threads/{id}/messages` | `{content, model?, web?, docs?, charts?, suggestions?, effort?, extended_thinking?}` | SSE stream. Events: `user_message`, `thinking` (`{text}`), `delta` (`{text}`), `compaction` (`{content}`, when the API compacts), `web_activity`, `web_result`, `done` (the saved assistant message, including usage and its `suggestions`), `error`. `web` and `docs` default to false; `suggestions` defaults to true (false stores none for that turn). `effort` is `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `DELETE` | `/api/suggestions/{id}` | | Marks a suggested side chat used: it is no longer returned. 204; 404 for an unknown id, and nothing changes. |
 | `POST` | `/api/transcribe` | multipart `audio` (WAV) | `{text}`. Local Parakeet. 400 if the file is not a WAV, 413 over 8 MB, 503 if the model fails. |
 
 A failed chat turn emits `error` and deletes the user message it had just saved, so the tree does not keep a turn that never got a reply.

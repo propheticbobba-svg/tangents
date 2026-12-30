@@ -693,3 +693,82 @@ def test_web_activity_survives_malformed_json():
         "query": "",
         "url": "",
     }
+
+
+def test_parse_turn_notes_sanitises_questions():
+    from app.llm import QUESTION_MAX_CHARS, parse_turn_notes
+
+    long_one = "How does this connect to " + "everything else " * 12
+    raw = (
+        '"Working through the main argument."\n'
+        "Side questions:\n"
+        "- What is a limit, really?\n"
+        "-   “Why not use series instead?”  \n"
+        "- what is a limit, really?\n"
+        "- \n"
+        f"- {long_one}\n"
+        "- A fourth one that is never kept?\n"
+    )
+    sketch, questions = parse_turn_notes(raw)
+    assert sketch == "Working through the main argument."
+    assert questions[:2] == ["What is a limit, really?", "Why not use series instead?"]
+    assert len(questions) == 3
+    assert len(questions[2]) <= QUESTION_MAX_CHARS
+    assert all("\n" not in q and q for q in questions)
+
+
+def test_parse_turn_notes_degrades_to_sketch_only():
+    from app.llm import parse_turn_notes
+
+    assert parse_turn_notes("Working through limits.") == ("Working through limits.", [])
+    assert parse_turn_notes("Working through limits.\nSide questions:\n1. Why?\n* How?") == (
+        "Working through limits.",
+        [],
+    )
+    assert parse_turn_notes("Working through limits.\nside questions:\n- Only one?") == (
+        "Working through limits.",
+        [],
+    )
+    assert parse_turn_notes("Side questions:\n- Why this?\n- Why that?") == (
+        None,
+        ["Why this?", "Why that?"],
+    )
+
+
+def test_suggest_turn_notes_uses_one_request_and_fails_quietly(monkeypatch):
+    from app.llm import NOTES_MAX_TOKENS, QUESTIONS_MARKER, suggest_turn_notes
+
+    messages = _Messages(text="Working on proofs.\nSide questions:\n- Why induction?\n- What is a lemma?")
+    monkeypatch.setattr("app.llm.require_config", lambda: None)
+    monkeypatch.setattr("app.llm._client", lambda: _Client(messages))
+    assert suggest_turn_notes("Center", None, "hi", "a reply") == (
+        "Working on proofs.",
+        ["Why induction?", "What is a lemma?"],
+    )
+    assert messages.kwargs["max_tokens"] == NOTES_MAX_TOKENS
+    assert messages.kwargs["model"] == TITLE_MODEL
+    assert QUESTIONS_MARKER in messages.kwargs["messages"][0]["content"]
+
+    off = _Messages(text="Working on proofs.")
+    monkeypatch.setattr("app.llm._client", lambda: _Client(off))
+    assert suggest_turn_notes("Center", None, "hi", "a reply", questions=False) == (
+        "Working on proofs.",
+        [],
+    )
+    assert off.kwargs["max_tokens"] == SKETCH_MAX_TOKENS
+    assert off.kwargs["messages"][0]["content"].startswith(f"{SKETCH_INSTRUCTION}\n\n")
+
+    failed = _Messages(error=RuntimeError("down"))
+    monkeypatch.setattr("app.llm._client", lambda: _Client(failed))
+    assert suggest_turn_notes("Center", None, "hi", "a reply") == (None, [])
+
+    class _Cut:
+        stop_reason = "max_tokens"
+        content = [_Block("Working on proofs.\nSide questions:\n- Why")]
+
+    class _CuttingMessages(_Messages):
+        def create(self, **kwargs):
+            return _Cut()
+
+    monkeypatch.setattr("app.llm._client", lambda: _Client(_CuttingMessages()))
+    assert suggest_turn_notes("Center", None, "hi", "a reply") == (None, [])

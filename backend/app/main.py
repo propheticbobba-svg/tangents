@@ -25,6 +25,9 @@ from app.config import get_settings, load_settings
 from app.context import get_context
 from app.db import (
     add_bookmark,
+    add_suggestions,
+    delete_suggestion,
+    suggestions_for,
     list_bookmarks,
     remove_bookmark,
     center_thread,
@@ -54,7 +57,7 @@ from app.db import (
     update_goal,
 )
 from app.learning_map import render_learning_map
-from app.llm import LLMError, stream_chat, suggest_sketch, suggest_title
+from app.llm import LLMError, stream_chat, suggest_title, suggest_turn_notes
 from app.rag import (
     UnsupportedDocument,
     delete_document,
@@ -107,6 +110,7 @@ class NewMessage(BaseModel):
     web: bool = False
     docs: bool = False
     charts: bool = False
+    suggestions: bool = True
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     extended_thinking: bool = False
 
@@ -391,6 +395,17 @@ def get_bookmarks(conversation_id: str) -> list[dict]:
         conn.close()
 
 
+@app.delete("/api/suggestions/{suggestion_id}", status_code=204)
+def remove_suggestion(suggestion_id: str) -> None:
+    """Mark a suggested side chat used, so it is not offered again."""
+    conn = connect()
+    try:
+        if not delete_suggestion(conn, suggestion_id):
+            raise HTTPException(status_code=404, detail="Suggestion not found")
+    finally:
+        conn.close()
+
+
 @app.post("/api/threads", status_code=201)
 def post_thread(body: NewThread) -> dict:
     conn = connect()
@@ -448,6 +463,7 @@ def _chat_events(
     effort: str | None = None,
     extended_thinking: bool = False,
     charts: bool = False,
+    suggestions: bool = True,
 ) -> Iterator[str]:
     conn = connect()
     message_id: str | None = None
@@ -541,22 +557,37 @@ def _chat_events(
             reply_text = text_of(done["content"])
             if reply_text:
                 _name_first_turn(conn, thread_id, content, undo, reply_text)
+                questions: list[str] = []
                 try:
                     named = get_thread(conn, thread_id)
                     if named is not None:
-                        sketch = suggest_sketch(
-                            named["title"], named["sketch"], content, reply_text
+                        sketch, questions = suggest_turn_notes(
+                            named["title"],
+                            named["sketch"],
+                            content,
+                            reply_text,
+                            questions=suggestions,
                         )
                         if sketch:
                             set_thread_sketch(conn, thread_id, sketch)
                 except Exception:
                     logger.exception("could not store the node sketch")
+                if suggestions and questions:
+                    try:
+                        add_suggestions(conn, assistant["id"], questions)
+                    except Exception:
+                        logger.exception("could not store the suggested side chats")
             elif undo.get("first_turn"):
                 try:
                     rename_thread(conn, thread_id, short_title(content))
                 except Exception:
                     logger.exception("could not store the fallback title")
-            yield _sse("done", slim_message(assistant))
+            try:
+                stored = suggestions_for(conn, assistant["id"])
+            except Exception:
+                logger.exception("could not read the suggested side chats")
+                stored = []
+            yield _sse("done", {**slim_message(assistant), "suggestions": stored})
         except LLMError as exc:
             _fail_turn(conn, thread_id, message_id, undo)
             message_id = None
@@ -597,6 +628,7 @@ async def post_message(thread_id: str, body: NewMessage) -> StreamingResponse:
                 body.effort,
                 body.extended_thinking,
                 charts=body.charts,
+                suggestions=body.suggestions,
             ):
                 loop.call_soon_threadsafe(queue.put_nowait, chunk)
         except Exception as exc:

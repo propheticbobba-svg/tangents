@@ -88,6 +88,25 @@ SKETCH_INSTRUCTION = (
     "Do not copy sentences from the user or the reply.\n"
     "Reply with only the sketch. One paragraph. No title, no quotes, no markdown."
 )
+# The sketch rules with the last line ("Reply with only the sketch") swapped for
+# one that leaves room for the questions that follow.
+SKETCH_NOTES_INSTRUCTION = (
+    SKETCH_INSTRUCTION.rsplit("\n", 1)[0]
+    + "\nWrite the sketch first as one paragraph. No title, no quotes, no markdown."
+)
+QUESTIONS_MARKER = "Side questions:"
+QUESTION_MAX_CHARS = 120
+QUESTIONS_MIN = 2
+QUESTIONS_MAX = 3
+NOTES_MAX_TOKENS = 320
+QUESTIONS_INSTRUCTION = (
+    "After the sketch, write a line that says exactly:\n"
+    f"{QUESTIONS_MARKER}\n"
+    "Then write 2 or 3 short follow-up questions the user might ask as a side chat "
+    "from the latest reply: a term worth unpacking, an alternative, or a why. "
+    "Write each as the user would type it, one line each, at most 120 characters, "
+    'starting with "- ". No numbering, no quotes, no markdown.'
+)
 _TITLE_QUOTES = "\"'`“”‘’"
 
 logger = logging.getLogger("tangents")
@@ -608,16 +627,99 @@ def suggest_sketch(
     return sketch
 
 
+def sanitize_question(raw: str) -> str:
+    """One line, quotes removed, capped like a title (at QUESTION_MAX_CHARS)."""
+    line = raw.split("\n", 1)[0]
+    collapsed = " ".join(line.split()).strip()
+    if len(collapsed) >= 2 and collapsed[0] in _TITLE_QUOTES and collapsed[-1] in _TITLE_QUOTES:
+        collapsed = collapsed[1:-1].strip()
+    collapsed = collapsed.lstrip("#").strip()
+    if len(collapsed) > QUESTION_MAX_CHARS:
+        collapsed = collapsed[:QUESTION_MAX_CHARS].rstrip()
+    return collapsed
+
+
+def parse_turn_notes(raw: str) -> tuple[str | None, list[str]]:
+    """Split a combined sketch + side questions answer.
+
+    The sketch is everything before the first line that is exactly the marker.
+    With no marker the whole answer is the sketch, as before suggestions existed.
+    After the marker only lines starting with "- " count. Empty and duplicate
+    questions are dropped, at most three are kept, and fewer than two means none.
+    """
+    lines = raw.split("\n")
+    marker_at = None
+    for index, line in enumerate(lines):
+        if line.strip().lower() == QUESTIONS_MARKER.lower():
+            marker_at = index
+            break
+    if marker_at is None:
+        return sanitize_sketch(raw), []
+    sketch = sanitize_sketch("\n".join(lines[:marker_at]))
+    questions: list[str] = []
+    seen: set[str] = set()
+    for line in lines[marker_at + 1 :]:
+        stripped = line.strip()
+        if not stripped.startswith("- "):
+            continue
+        question = sanitize_question(stripped[2:])
+        key = question.lower()
+        if not question or key in seen:
+            continue
+        seen.add(key)
+        questions.append(question)
+        if len(questions) == QUESTIONS_MAX:
+            break
+    if len(questions) < QUESTIONS_MIN:
+        questions = []
+    return sketch, questions
+
+
+def suggest_turn_notes(
+    title: str,
+    previous: str | None,
+    user_text: str,
+    reply_text: str,
+    questions: bool = True,
+) -> tuple[str | None, list[str]]:
+    """The node's new sketch and, when asked, 2-3 suggested side chat questions.
+
+    One Haiku request either way. With questions off this is exactly the sketch
+    request. A failed, empty or cut-off call gives (None, []): the old sketch
+    stays and no questions are stored.
+    """
+    if not questions:
+        return suggest_sketch(title, previous, user_text, reply_text), []
+    reply_text = strip_chart_blocks(reply_text)
+    if not reply_text.strip():
+        return None, []
+    try:
+        raw = _fetch_sketch(title, previous, user_text, reply_text, with_questions=True)
+    except Exception as exc:
+        logger.warning("sketch call failed: %s", exc)
+        return None, []
+    sketch, found = parse_turn_notes(raw)
+    if not sketch:
+        logger.warning("sketch call returned nothing usable")
+    if not found:
+        logger.info("sketch call returned no usable side questions")
+    return sketch, found
+
+
 def _fetch_sketch(
     title: str,
     previous: str | None,
     user_text: str,
     reply_text: str,
+    with_questions: bool = False,
 ) -> str:
     require_config()
     prior = previous.strip() if previous and previous.strip() else "(none)"
+    instruction = SKETCH_INSTRUCTION
+    if with_questions:
+        instruction = f"{SKETCH_NOTES_INSTRUCTION}\n{QUESTIONS_INSTRUCTION}"
     prompt = (
-        f"{SKETCH_INSTRUCTION}\n\n"
+        f"{instruction}\n\n"
         f"Node title: {title}\n\n"
         f"Previous sketch:\n{prior}\n\n"
         f"Latest user message:\n{title_excerpt(user_text)}\n\n"
@@ -626,7 +728,7 @@ def _fetch_sketch(
     try:
         response = _client().messages.create(
             model=TITLE_MODEL,
-            max_tokens=SKETCH_MAX_TOKENS,
+            max_tokens=NOTES_MAX_TOKENS if with_questions else SKETCH_MAX_TOKENS,
             # Haiku 5.5 thinks by default, and thinking would spend the small token cap.
             thinking={"type": "disabled"},
             messages=[{"role": "user", "content": prompt}],
