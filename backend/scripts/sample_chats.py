@@ -136,6 +136,26 @@ def _add_thread(
     return ids
 
 
+SAMPLE_SUGGESTIONS = (
+    "What does that term mean here?",
+    "Is there another way to do this?",
+    "Why does this work?",
+)
+
+
+def _add_suggestions(conn: sqlite3.Connection, clock: _Clock, message_id: str, label: str) -> None:
+    """Three clearly marked suggested side chats on an assistant reply."""
+    created_at = clock.tick()
+    for n, text in enumerate(SAMPLE_SUGGESTIONS, start=1):
+        conn.execute(
+            """
+            INSERT INTO suggestions (id, message_id, ord, text, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (f"{message_id}-s{n}", message_id, n - 1, f"Sample suggestion {n}{label}: {text}", created_at),
+        )
+
+
 def _add_conversation(
     conn: sqlite3.Connection, clock: _Clock, conversation_id: str, goal: str
 ) -> str:
@@ -159,6 +179,9 @@ def _seed_long(conn: sqlite3.Connection, clock: _Clock) -> None:
         conn, clock, thread_id=a, conversation_id=cid, title="Sample side chat A",
         parent_thread_id=center, fork_message_id=center_ids[9], label="Side chat A", count=24,
     )
+    # The main chat and side chat A end in a reply with suggested side chats; B does not.
+    _add_suggestions(conn, clock, center_ids[-1], "")
+    _add_suggestions(conn, clock, a_ids[-1], " (Side chat A)")
     b = f"{cid}-b"
     b_ids = _add_thread(
         conn, clock, thread_id=b, conversation_id=cid, title="Sample side chat B",

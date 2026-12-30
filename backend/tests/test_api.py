@@ -818,7 +818,13 @@ def test_learning_map_lists_sibling_sketches_without_their_messages(client, monk
         }.get(user_text)
 
     monkeypatch.setattr("app.main.suggest_title", titles)
-    monkeypatch.setattr("app.main.suggest_sketch", sketches)
+    monkeypatch.setattr(
+        "app.main.suggest_turn_notes",
+        lambda title, previous, user_text, reply_text, questions=True: (
+            sketches(title, previous, user_text, reply_text),
+            [],
+        ),
+    )
     calls = []
 
     def fake_stream(

@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS suggestions (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    ord INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_suggestions_message ON suggestions(message_id);
 CREATE INDEX IF NOT EXISTS idx_documents_conversation ON documents(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_conversation ON chunks(conversation_id);
 
@@ -315,6 +324,17 @@ def delete_conversation(conn: sqlite3.Connection, conversation_id: str) -> bool:
     )
     conn.execute(
         """
+        DELETE FROM suggestions
+        WHERE message_id IN (
+            SELECT m.id FROM messages m
+            JOIN threads t ON t.id = m.thread_id
+            WHERE t.conversation_id = ?
+        )
+        """,
+        (conversation_id,),
+    )
+    conn.execute(
+        """
         DELETE FROM messages
         WHERE thread_id IN (SELECT id FROM threads WHERE conversation_id = ?)
         """,
@@ -374,6 +394,13 @@ def delete_thread(conn: sqlite3.Connection, thread_id: str) -> bool | None:
     conn.execute(
         f"""
         DELETE FROM bookmarks
+        WHERE message_id IN (SELECT id FROM messages WHERE thread_id IN ({placeholders}))
+        """,
+        ids,
+    )
+    conn.execute(
+        f"""
+        DELETE FROM suggestions
         WHERE message_id IN (SELECT id FROM messages WHERE thread_id IN ({placeholders}))
         """,
         ids,
@@ -518,8 +545,38 @@ def insert_message(
 
 def delete_message(conn: sqlite3.Connection, message_id: str) -> None:
     conn.execute("DELETE FROM bookmarks WHERE message_id = ?", (message_id,))
+    conn.execute("DELETE FROM suggestions WHERE message_id = ?", (message_id,))
     conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
     conn.commit()
+
+
+def add_suggestions(conn: sqlite3.Connection, message_id: str, texts: list[str]) -> None:
+    """Store suggested side chat questions for a reply. They are not message content."""
+    created_at = now()
+    for ord_, text in enumerate(texts):
+        conn.execute(
+            """
+            INSERT INTO suggestions (id, message_id, ord, text, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (new_id(), message_id, ord_, text, created_at),
+        )
+    conn.commit()
+
+
+def suggestions_for(conn: sqlite3.Connection, message_id: str) -> list[dict[str, str]]:
+    rows = conn.execute(
+        "SELECT id, text FROM suggestions WHERE message_id = ? ORDER BY ord ASC, id ASC",
+        (message_id,),
+    ).fetchall()
+    return [{"id": row["id"], "text": row["text"]} for row in rows]
+
+
+def delete_suggestion(conn: sqlite3.Connection, suggestion_id: str) -> bool:
+    """Mark a suggestion used by removing it. False if there is no such suggestion."""
+    cursor = conn.execute("DELETE FROM suggestions WHERE id = ?", (suggestion_id,))
+    conn.commit()
+    return cursor.rowcount > 0
 
 
 def add_bookmark(conn: sqlite3.Connection, message_id: str) -> bool:
@@ -625,11 +682,20 @@ def thread_view(conn: sqlite3.Connection, thread: dict[str, Any]) -> dict[str, A
     view["fork_snippet"] = fork_snippet
     view["fork_position"] = fork_position(conn, thread)
     marked = bookmarked_ids(conn, thread["id"])
-    messages = [{**m, "bookmarked": m["id"] in marked} for m in messages_in_thread(conn, thread["id"])]
+    messages = [
+        {**m, "bookmarked": m["id"] in marked, "suggestions": []}
+        for m in messages_in_thread(conn, thread["id"])
+    ]
+    # Suggested side chats are served on the thread's latest reply only.
+    for message in reversed(messages):
+        if message["role"] == "assistant":
+            message["suggestions"] = suggestions_for(conn, message["id"])
+            break
     if forked_from is not None:
         forked_from = {
             **forked_from,
             "bookmarked": forked_from["id"] in bookmarked_ids(conn, forked_from["thread_id"]),
+            "suggestions": [],
         }
     return {
         "thread": view,

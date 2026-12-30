@@ -255,3 +255,50 @@ def test_wide_option_adds_a_marked_wide_sample_chat(db_file):
     assert run_script(db_file).returncode == 0
     with TestClient(app) as client:
         assert "sample-wide" not in {c["id"] for c in sample_chats(client)}
+
+
+def test_sample_chats_have_suggestions_on_main_and_side_chat_a(db_file, monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    result = run_script(db_file)
+    assert result.returncode == 0, result.stderr
+    assert "ANTHROPIC_LOADED=False" in result.stdout
+
+    from app.main import app
+
+    def latest_reply(client, thread_id):
+        messages = client.get(f"/api/threads/{thread_id}/messages").json()["messages"]
+        replies = [m for m in messages if m["role"] == "assistant"]
+        assert messages[-1]["id"] == replies[-1]["id"]
+        for earlier in replies[:-1]:
+            assert earlier["suggestions"] == []
+        return replies[-1]
+
+    def check(client):
+        threads = client.get("/api/conversations/sample-long/tree").json()["threads"]
+        center = next(t for t in threads if t["parent_thread_id"] is None)
+        side_a = next(t for t in threads if t["parent_thread_id"] == center["id"])
+        side_b = next(t for t in threads if t["parent_thread_id"] == side_a["id"])
+        for thread in (center, side_a):
+            suggestions = latest_reply(client, thread["id"])["suggestions"]
+            assert len(suggestions) == 3
+            for n, suggestion in enumerate(suggestions, start=1):
+                assert suggestion["text"].startswith(f"Sample suggestion {n}")
+                assert suggestion["id"].startswith("sample-")
+        assert latest_reply(client, side_b["id"])["suggestions"] == []
+
+    def total():
+        conn = connect()
+        try:
+            return conn.execute("SELECT COUNT(*) FROM suggestions").fetchone()[0]
+        finally:
+            conn.close()
+
+    with TestClient(app) as client:
+        check(client)
+    first = total()
+    assert first == 6
+
+    assert run_script(db_file).returncode == 0
+    with TestClient(app) as client:
+        check(client)
+    assert total() == first
