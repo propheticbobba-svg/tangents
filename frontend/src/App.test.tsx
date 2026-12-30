@@ -5,7 +5,7 @@ import * as api from "./api";
 import { App } from "./App";
 import { OPEN_BRANCH_KEY } from "./branchState";
 import { docToDraft, type Draft } from "./draft";
-import type { Conversation, Message, Thread, ThreadView, Tree } from "./types";
+import type { Conversation, Message, Suggestion, Thread, ThreadView, Tree } from "./types";
 
 vi.mock("./api");
 vi.mock("plotly.js-dist-min", () => ({
@@ -1588,5 +1588,291 @@ describe("When the browser blocks saved data", () => {
     await waitFor(() => expect((switchNamed(SWITCHES[1]!) as HTMLButtonElement).disabled).toBe(false));
     for (const name of SWITCHES) expect(switchNamed(name).getAttribute("aria-checked")).toBe("true");
     localStorage.clear();
+  });
+});
+
+describe("Ghost cards for suggested side chats", () => {
+  // Like the long sample chat: the main chat and side chat A have suggestions,
+  // side chat B (nested in A) has none.
+  const A: Thread = { ...CENTER, id: "ta", parent_thread_id: "center", fork_message_id: "a1", title: "Side chat A" };
+  const B: Thread = { ...CENTER, id: "tb", parent_thread_id: "ta", fork_message_id: "aa", title: "Side chat B" };
+  const Q = (id: string, text: string): Suggestion => ({ id, text });
+  const MAIN_QS = [Q("s1", "What about trains?"), Q("s2", "Cheapest week to fly?"), Q("s3", "Where to stay?")];
+  const A_QS = [Q("x1", "Night trains in Italy?"), Q("x2", "Rail passes worth it?"), Q("x3", "Seat reservations?")];
+
+  // A small in-memory server: side chats made, suggestions used, replies added.
+  let server: {
+    threads: Thread[];
+    messages: Record<string, Message[]>;
+    suggestions: Record<string, Suggestion[]>;
+    created: number;
+  };
+  // Calls to these wait for their gate to open, when one is set.
+  let gates: { messages: Record<string, Promise<void>>; create: Promise<void> | null };
+
+  function useServer(mainQs: Suggestion[] = MAIN_QS) {
+    server = {
+      threads: [CENTER, A, B],
+      messages: {
+        center: [msg("u1", "center", "user", "question one"), msg("a1", "center", "assistant", "answer one")],
+        ta: [msg("ua", "ta", "user", "a question"), msg("aa", "ta", "assistant", "inside Side chat A")],
+        tb: [msg("ub", "tb", "user", "b question"), msg("ab", "tb", "assistant", "inside Side chat B")],
+      },
+      suggestions: { a1: [...mainQs], aa: [...A_QS] },
+      created: 0,
+    };
+    gates = { messages: {}, create: null };
+    mocked.listConversations.mockImplementation(async () => [
+      { ...CHAT, side_chat_count: server.threads.length - 1 },
+    ]);
+    mocked.getTree.mockImplementation(async () => ({ conversation_id: "c1", goal: "Trip", threads: [...server.threads] }) as Tree);
+    mocked.getMessages.mockImplementation(async (id) => {
+      const gate = gates.messages[id];
+      if (gate) await gate;
+      const thread = server.threads.find((t) => t.id === id) ?? CENTER;
+      const messages = (server.messages[id] ?? []).map((m) => ({ ...m, suggestions: [] as Suggestion[] }));
+      const latest = [...messages].reverse().find((m) => m.role === "assistant");
+      if (latest) latest.suggestions = [...(server.suggestions[latest.id] ?? [])];
+      return serverView(thread, messages);
+    });
+    mocked.createThread.mockImplementation(async (forkMessageId) => {
+      if (gates.create) await gates.create;
+      server.created += 1;
+      const parent = Object.entries(server.messages).find(([, list]) => list.some((m) => m.id === forkMessageId))![0];
+      const thread: Thread = {
+        ...CENTER,
+        id: `new${server.created}`,
+        parent_thread_id: parent,
+        fork_message_id: forkMessageId,
+        title: `New side chat ${server.created}`,
+        created_at: `2026-01-02T00:0${server.created}:00Z`,
+      };
+      server.threads.push(thread);
+      server.messages[thread.id] = [];
+      return thread;
+    });
+    mocked.markSuggestionUsed.mockImplementation(async (id) => {
+      for (const key of Object.keys(server.suggestions)) {
+        server.suggestions[key] = server.suggestions[key]!.filter((s) => s.id !== id);
+      }
+    });
+  }
+
+  function gate() {
+    let open!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { promise, open };
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    useServer();
+  });
+
+  const ghostCards = () => Array.from(document.querySelectorAll<HTMLButtonElement>("aside button.ghost-card"));
+  const ghostQuestions = () => ghostCards().map((card) => card.getAttribute("aria-label")!.replace("Suggested side chat: ", ""));
+  const ghostCard = (text: string) => ghostCards().find((card) => card.title === text)!;
+  const box = () => screen.getByRole("textbox", { name: "Message" });
+  const editor = () => (box() as unknown as { editor: Editor }).editor;
+  const realBoxes = () =>
+    Array.from(document.querySelectorAll<HTMLElement>("aside .react-flow__node"))
+      .map((node) => node.dataset.id!)
+      .filter((id) => !id.startsWith("ghost:"))
+      .sort();
+  const chatsIdle = () => expect(screen.getByRole("button", { name: /Chats/ }).hasAttribute("disabled")).toBe(false);
+
+  async function start() {
+    const result = render(<App />);
+    await screen.findByText("answer one");
+    await waitFor(() => expect(ghostCards().length).toBeGreaterThan(0));
+    return result;
+  }
+  async function open(title: string, landmark: string) {
+    fireEvent.click(within(document.querySelector("aside")!).getByText(title));
+    await screen.findByText(landmark);
+  }
+  function type(text: string) {
+    act(() => {
+      editor().commands.insertContent(text);
+    });
+  }
+
+  it("A2 each branch shows only its own latest reply's ghost cards, never more than three", async () => {
+    useServer([...MAIN_QS, Q("s4", "A fourth question?")]);
+    await start();
+    expect(ghostQuestions()).toEqual(MAIN_QS.map((q) => q.text));
+
+    await open("Side chat A", "inside Side chat A");
+    await waitFor(() => expect(ghostQuestions()).toEqual(A_QS.map((q) => q.text)));
+    await open("Side chat B", "inside Side chat B");
+    await waitFor(() => expect(ghostCards()).toHaveLength(0));
+
+    // Rapid switching: A's messages load slowly, B is opened before they arrive.
+    await open("Trip", "answer one");
+    const slow = gate();
+    gates.messages.ta = slow.promise;
+    fireEvent.click(within(document.querySelector("aside")!).getByText("Side chat A"));
+    // While A loads, the main chat's ghosts are not shown under A.
+    expect(ghostCards()).toHaveLength(0);
+    delete gates.messages.ta;
+    await open("Side chat B", "inside Side chat B");
+    await act(async () => {
+      slow.open();
+      await slow.promise;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.getByText("inside Side chat B")).toBeTruthy();
+    expect(ghostCards()).toHaveLength(0);
+    await open("Side chat A", "inside Side chat A");
+    await waitFor(() => expect(ghostQuestions()).toEqual(A_QS.map((q) => q.text)));
+    expect(ghostCards().length).toBeLessThanOrEqual(3);
+  });
+
+  it("A3 clicking a ghost card opens a new empty side chat with the question in the box, nothing sent", async () => {
+    await start();
+    fireEvent.click(ghostCard("Cheapest week to fly?"));
+
+    await waitFor(() => expect(box().textContent).toBe("Cheapest week to fly?"));
+    expect(mocked.createThread).toHaveBeenCalledWith("a1");
+    // A real box in the tree, and the one that is open.
+    const aside = within(document.querySelector("aside")!);
+    expect(aside.getByText("New side chat 1")).toBeTruthy();
+    expect(realBoxes()).toContain("new1");
+    expect(document.querySelectorAll("article[data-message-id]")).toHaveLength(0);
+    expect(screen.queryByText("answer one")).toBeNull();
+    await waitFor(chatsIdle);
+    expect(mocked.streamMessage).not.toHaveBeenCalled();
+    // The new side chat has no reply, so no ghosts.
+    expect(ghostCards()).toHaveLength(0);
+  });
+
+  it("A4 going back after clicking a ghost card shows only the other two", async () => {
+    await start();
+    fireEvent.click(ghostCard("What about trains?"));
+    await waitFor(() => expect(box().textContent).toBe("What about trains?"));
+    await waitFor(() => expect(mocked.markSuggestionUsed).toHaveBeenCalledWith("s1"));
+
+    await open("Trip", "answer one");
+    await waitFor(() => expect(ghostQuestions()).toEqual(["Cheapest week to fly?", "Where to stay?"]));
+    // The new side chat is a normal box, with Delete like any other.
+    expect(document.querySelector('aside button[aria-label="Delete New side chat 1"]')).not.toBeNull();
+    expect(realBoxes()).toEqual(["center", "new1", "ta", "tb"]);
+  });
+
+  it("A5 ghost cards hide while a reply streams, new ones appear on done, old ones return on failure", async () => {
+    const midway = gate();
+    const reply = msg("a-new", "center", "assistant", "a fresh answer");
+    const NEW_QS = [Q("n1", "Pack light?"), Q("n2", "Travel insurance?")];
+    mocked.streamMessage.mockImplementationOnce(async (threadId, content, ...rest) => {
+      const onEvent = rest[rest.length - 1] as (event: unknown) => void;
+      const user = msg("u-new", threadId, "user", content);
+      onEvent({ event: "user_message", data: user });
+      onEvent({ event: "delta", data: { text: "a fresh" } });
+      await midway.promise;
+      server.messages.center!.push(user, reply);
+      server.suggestions["a-new"] = [...NEW_QS];
+      onEvent({ event: "done", data: { ...reply, suggestions: NEW_QS } });
+    });
+    await start();
+    type("Any tips?");
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+    await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(1));
+    // While the reply is coming, the previous reply's ghosts are hidden.
+    await waitFor(() => expect(ghostCards()).toHaveLength(0));
+
+    // The re-fetch after the reply hangs: the new ghosts come from the done event.
+    const refetch = gate();
+    gates.messages.center = refetch.promise;
+    await act(async () => {
+      midway.open();
+      await midway.promise;
+    });
+    await waitFor(() => expect(ghostQuestions()).toEqual(NEW_QS.map((q) => q.text)));
+    delete gates.messages.center;
+    await act(async () => {
+      refetch.open();
+      await refetch.promise;
+    });
+    await waitFor(chatsIdle);
+    expect(ghostQuestions()).toEqual(NEW_QS.map((q) => q.text));
+
+    // A failed send hides them while it runs, then brings them back.
+    const failing = gate();
+    mocked.streamMessage.mockImplementationOnce(async (...args) => {
+      const onEvent = args[args.length - 1] as (event: unknown) => void;
+      await failing.promise;
+      onEvent({ event: "error", data: { error: "Claude is overloaded" } });
+    });
+    type("Another?");
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+    await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(ghostCards()).toHaveLength(0));
+    await act(async () => {
+      failing.open();
+      await failing.promise;
+    });
+    await screen.findByText(/Claude is overloaded/);
+    await waitFor(() => expect(ghostQuestions()).toEqual(NEW_QS.map((q) => q.text)));
+  });
+
+  it("A6 a reload without clicking a ghost keeps the same boxes and side chat count", async () => {
+    const first = await start();
+    expect(ghostCards()).toHaveLength(3);
+    const before = realBoxes();
+    expect(before).toEqual(["center", "ta", "tb"]);
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    expect(await screen.findByText(/\b2 side chats\b/)).toBeTruthy();
+
+    first.unmount();
+    cleanup();
+    await start();
+    expect(realBoxes()).toEqual(before);
+    fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+    expect(await screen.findByText(/\b2 side chats\b/)).toBeTruthy();
+    expect(mocked.createThread).not.toHaveBeenCalled();
+    // Ghost cards are not in the path bar either.
+    expect(screen.queryByRole("navigation")?.textContent ?? "").not.toContain("What about trains?");
+  });
+
+  it("A7 a failed side chat creation shows an error, stays in the branch and keeps the ghost", async () => {
+    mocked.createThread.mockRejectedValueOnce(new Error("Could not create the side chat"));
+    await start();
+    fireEvent.click(ghostCard("Where to stay?"));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not create the side chat");
+    await waitFor(chatsIdle);
+    expect(screen.getByText("answer one")).toBeTruthy();
+    expect(box().textContent).toBe("");
+    expect(ghostQuestions()).toEqual(MAIN_QS.map((q) => q.text));
+    expect(realBoxes()).toEqual(["center", "ta", "tb"]);
+    expect(mocked.markSuggestionUsed).not.toHaveBeenCalled();
+  });
+
+  it("A10 showing ghosts and switching branches creates no side chat; a double click creates one", async () => {
+    await start();
+    await open("Side chat A", "inside Side chat A");
+    await open("Side chat B", "inside Side chat B");
+    await open("Trip", "answer one");
+    await waitFor(() => expect(ghostCards()).toHaveLength(3));
+    expect(mocked.createThread).not.toHaveBeenCalled();
+    expect((await api.getTree("c1")).threads.map((t) => t.id)).toEqual(["center", "ta", "tb"]);
+
+    // Two quick clicks while the first is still creating the side chat.
+    const slow = gate();
+    gates.create = slow.promise;
+    const card = ghostCard("What about trains?");
+    fireEvent.click(card);
+    fireEvent.click(card);
+    await act(async () => {
+      slow.open();
+      await slow.promise;
+    });
+    await waitFor(() => expect(box().textContent).toBe("What about trains?"));
+    await waitFor(chatsIdle);
+    expect(mocked.createThread).toHaveBeenCalledTimes(1);
+    expect((await api.getTree("c1")).threads.map((t) => t.id)).toEqual(["center", "ta", "tb", "new1"]);
   });
 });

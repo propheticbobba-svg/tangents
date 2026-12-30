@@ -458,6 +458,38 @@ textarea {
   box-shadow: 0 0 0 2px var(--panel);
 }
 
+/* Suggested side chat ("ghost") on the tree: dashed, no shadow, clearly fainter
+   than a real card. Existing tokens only, so it follows both themes. */
+.ghost-card {
+  border: 1px dashed color-mix(in srgb, var(--muted) 55%, transparent);
+  background: color-mix(in srgb, var(--panel) 45%, transparent);
+  box-shadow: none;
+  color: var(--muted);
+  opacity: 0.7;
+  cursor: pointer;
+  transition: opacity 150ms, border-color 150ms;
+}
+
+.ghost-card:hover,
+.ghost-card:focus-visible {
+  opacity: 1;
+  border-color: var(--accent);
+}
+
+.ghost-card:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  outline-offset: 2px;
+}
+
+/* The question wraps to at most two lines inside the fixed-size ghost card. */
+.ghost-question {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- Mic ---------- */
 
 .mic-idle {

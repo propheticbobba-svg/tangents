@@ -51,7 +51,11 @@ export type Message = {
   is_note: boolean;
   usage: Usage | null;
   bookmarked?: boolean;
+  /** Suggested side chat questions; only the branch's latest reply carries them. */
+  suggestions?: Suggestion[];
 };
+
+export type Suggestion = { id: string; text: string };
 
 export type Thread = {
   id: string;
