@@ -27,6 +27,7 @@ import { BookmarksPanel } from "./BookmarksPanel";
 import { SearchBox } from "./SearchBox";
 import { TreeView } from "./TreeView";
 import { loadCharts, saveCharts } from "./charts";
+import { loadSuggestions, saveSuggestions } from "./suggestions";
 import { loadDocSearch, saveDocSearch } from "./docsearch";
 import { ModelMenu } from "./ModelMenu";
 import {
@@ -123,6 +124,7 @@ export function App() {
   const [web, setWeb] = useState<boolean>(loadWebSearch);
   const [docs, setDocs] = useState<boolean>(loadDocSearch);
   const [charts, setCharts] = useState<boolean>(loadCharts);
+  const [suggestionsOn, setSuggestionsOn] = useState<boolean>(loadSuggestions);
   const [documents, setDocuments] = useState<DocumentInfo[]>([]);
   const [indexing, setIndexing] = useState<string | null>(null);
   const [docError, setDocError] = useState<string | null>(null);
@@ -462,7 +464,8 @@ export function App() {
   // Ghost cards for the open branch's latest reply. Tied to the branch whose
   // messages are on screen, so a quick switch never shows one branch's under another.
   const ghosts = useMemo<GhostSet | null>(() => {
-    if (replyPending || !threadId || !view || view.thread.id !== threadId) return null;
+    // The Suggestions switch off hides them everywhere; on again recomputes from what's open.
+    if (!suggestionsOn || replyPending || !threadId || !view || view.thread.id !== threadId) return null;
     let source: GhostSet | null = null;
     if (
       doneGhosts &&
@@ -477,7 +480,7 @@ export function App() {
     if (!source) return null;
     const suggestions = source.suggestions.filter((item) => !usedSuggestions.has(item.id)).slice(0, MAX_GHOSTS);
     return suggestions.length ? { ...source, suggestions } : null;
-  }, [replyPending, threadId, view, doneGhosts, usedSuggestions]);
+  }, [suggestionsOn, replyPending, threadId, view, doneGhosts, usedSuggestions]);
 
   async function send(targetConversationId: string, targetThreadId: string, content: string, restore?: Draft) {
     setMenuOpen(false);
@@ -522,6 +525,7 @@ export function App() {
         charts,
         info.efforts.length ? effort : null,
         (info.thinking as "adaptive" | "extended") === "extended" && extended,
+        suggestionsOn,
         (event) => {
         if (event.event === "user_message") {
           accepted();
@@ -716,7 +720,7 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full flex-col text-ink">
+    <div className="flex min-h-full flex-col text-ink md:h-full">
       <header className="relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-2 md:h-16 md:flex-nowrap md:gap-2.5 md:px-5 md:py-0">
         <span className="mr-2 flex shrink-0 items-center gap-2 font-sans text-lg font-bold tracking-tight">
           <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-accent" />
@@ -797,6 +801,22 @@ export function App() {
           <ToggleDot on={charts} />
           Charts
         </button>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={suggestionsOn}
+          aria-label="Show suggested side chats"
+          disabled={sending}
+          onClick={() => {
+            const next = !suggestionsOn;
+            setSuggestionsOn(next);
+            saveSuggestions(next);
+          }}
+          className={toggleClass(suggestionsOn)}
+        >
+          <ToggleDot on={suggestionsOn} />
+          Suggestions
+        </button>
         <div className="flex-1" />
         <button
           type="button"
@@ -848,7 +868,7 @@ export function App() {
           </div>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-visible">
+        <div data-testid="layout" className="flex flex-1 flex-col md:min-h-0 md:flex-row">
           <ChatPane
             jump={jump}
             scrollMemory={scrollMemory}

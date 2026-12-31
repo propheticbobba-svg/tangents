@@ -1003,6 +1003,36 @@ describe("Reopening where I left off", () => {
   });
 });
 
+/** Pretends the window is phone width (below md) or desktop for matchMedia; returns the undo. */
+function stubWidth(phone: boolean): () => void {
+  const originalMatch = window.matchMedia;
+  const originalWidth = window.innerWidth;
+  window.matchMedia = ((query: string) => ({
+    matches: query === "(max-width: 767px)" ? phone : false,
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+    onchange: null,
+  })) as unknown as typeof window.matchMedia;
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: phone ? 400 : 1280 });
+  return () => {
+    window.matchMedia = originalMatch;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+  };
+}
+
+/** Sends a wheel event and says whether anything stopped the browser from scrolling with it. */
+function wheelPrevented(target: Element): boolean {
+  const event = new WheelEvent("wheel", { deltaY: 300, bubbles: true, cancelable: true });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+const hasClass = (el: Element, name: string) => el.classList.contains(name);
+
 describe("Per-branch reading place", () => {
   const KEY = "tangents-branch-state:c1";
   const ROW = 100;
@@ -1426,6 +1456,18 @@ describe("Per-branch reading place", () => {
     await start("start of Side");
     expect(list().scrollTop).toBe(maxTop());
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("A9 at phone width an earlier place in a branch comes back after visiting another branch", async () => {
+    restore.push(stubWidth(true));
+    await start();
+    expect(document.querySelector<HTMLElement>(".react-flow")!.dataset.stacked).toBe("true");
+    expect(list().scrollTop).toBe(maxTop());
+    userScroll(250);
+    await open("Side");
+    expect(list().scrollTop).toBe(maxTop());
+    await open("Trip");
+    expect(list().scrollTop).toBe(250);
   });
 });
 
@@ -1874,5 +1916,246 @@ describe("Ghost cards for suggested side chats", () => {
     await waitFor(chatsIdle);
     expect(mocked.createThread).toHaveBeenCalledTimes(1);
     expect((await api.getTree("c1")).threads.map((t) => t.id)).toEqual(["center", "ta", "tb", "new1"]);
+  });
+
+  describe("Suggestions switch", () => {
+    const suggestionsSwitch = () => screen.getByRole("switch", { name: "Show suggested side chats" });
+    const isOn = () => suggestionsSwitch().getAttribute("aria-checked") === "true";
+    const sentSuggestions = (call: number) => {
+      const args = mocked.streamMessage.mock.calls[call]!;
+      return args[args.length - 2];
+    };
+
+    function expectNoError() {
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(document.body.textContent).not.toMatch(/insecure|SecurityError|something went wrong|couldn't save/i);
+    }
+
+    it("A1 with nothing saved the Suggestions switch is on and the main chat shows its ghost cards", async () => {
+      localStorage.clear();
+      await start();
+      expect(suggestionsSwitch().textContent).toContain("Suggestions");
+      expect(isOn()).toBe(true);
+      expect(document.querySelector("header")!.contains(suggestionsSwitch())).toBe(true);
+      expect(ghostQuestions()).toEqual(MAIN_QS.map((q) => q.text));
+    });
+
+    it("A2 turning Suggestions off hides every ghost card, keeps real side chats, and other branches and chats show none", async () => {
+      // A second chat whose main chat also has suggestions.
+      const OTHER: Conversation = { ...CHAT, id: "c2", goal: "Other chat", goal_snippet: "Other chat", side_chat_count: 0 };
+      const O_CENTER: Thread = { ...CENTER, id: "o-center", conversation_id: "c2", title: "Other chat" };
+      const trip = mocked.getTree.getMockImplementation()!;
+      const messages = mocked.getMessages.getMockImplementation()!;
+      mocked.listConversations.mockImplementation(async () => [{ ...CHAT, side_chat_count: 2 }, OTHER]);
+      mocked.getTree.mockImplementation(async (id) =>
+        id === "c2" ? ({ conversation_id: "c2", goal: "Other chat", threads: [O_CENTER] } as Tree) : trip(id),
+      );
+      mocked.getMessages.mockImplementation(async (id) =>
+        id === "o-center"
+          ? serverView(O_CENTER, [
+              msg("ou", "o-center", "user", "hello other"),
+              { ...msg("oa", "o-center", "assistant", "other answer"), suggestions: [Q("o1", "Other question?")] },
+            ])
+          : messages(id),
+      );
+
+      await start();
+      expect(ghostCards()).toHaveLength(3);
+      fireEvent.click(suggestionsSwitch());
+      expect(isOn()).toBe(false);
+      expect(ghostCards()).toHaveLength(0);
+      expect(realBoxes()).toEqual(["center", "ta", "tb"]);
+      expect(within(document.querySelector("aside")!).getByText("Side chat A")).toBeTruthy();
+
+      await open("Side chat A", "inside Side chat A");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ghostCards()).toHaveLength(0);
+      await open("Side chat B", "inside Side chat B");
+      expect(ghostCards()).toHaveLength(0);
+
+      fireEvent.click(screen.getByRole("button", { name: /Chats/ }));
+      fireEvent.click(await screen.findByRole("option", { name: /Other chat/ }));
+      await screen.findByText("other answer");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(ghostCards()).toHaveLength(0);
+      expect(isOn()).toBe(false);
+    });
+
+    it("A3 Suggestions off is remembered after a reload and turning it on brings the open branch's ghosts back", async () => {
+      const first = await start();
+      fireEvent.click(suggestionsSwitch());
+      expect(ghostCards()).toHaveLength(0);
+
+      first.unmount();
+      cleanup();
+      render(<App />);
+      await screen.findByText("answer one");
+      await waitFor(chatsIdle);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(isOn()).toBe(false);
+      expect(ghostCards()).toHaveLength(0);
+
+      fireEvent.click(suggestionsSwitch());
+      expect(isOn()).toBe(true);
+      expect(ghostQuestions()).toEqual(MAIN_QS.map((q) => q.text));
+    });
+
+    it("A4 a message sent with Suggestions off asks for no suggestions, and with it on asks for them", async () => {
+      mocked.streamMessage.mockImplementation(async (threadId, content, ...rest) => {
+        const onEvent = rest[rest.length - 1] as (event: unknown) => void;
+        onEvent({ event: "user_message", data: msg(`u-${content}`, threadId, "user", content) });
+        onEvent({ event: "done", data: { ...msg(`a-${content}`, threadId, "assistant", "ok"), suggestions: [] } });
+      });
+      await start();
+
+      type("With suggestions");
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(1));
+      expect(sentSuggestions(0)).toBe(true);
+      await waitFor(chatsIdle);
+
+      fireEvent.click(suggestionsSwitch());
+      type("Without suggestions");
+      fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+      await waitFor(() => expect(mocked.streamMessage).toHaveBeenCalledTimes(2));
+      expect(sentSuggestions(1)).toBe(false);
+    });
+
+    it("A5 with saved data blocked Suggestions starts on and turning it off still hides ghost cards with no error", async () => {
+      const working = globalThis.localStorage;
+      const refuse = () => {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      };
+      vi.stubGlobal("localStorage", { getItem: refuse, setItem: refuse, removeItem: refuse, clear: refuse, key: refuse });
+      try {
+        await start();
+        expect(isOn()).toBe(true);
+        expect(ghostCards()).toHaveLength(3);
+        fireEvent.click(suggestionsSwitch());
+        expect(isOn()).toBe(false);
+        expect(ghostCards()).toHaveLength(0);
+        await open("Side chat A", "inside Side chat A");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(ghostCards()).toHaveLength(0);
+        expectNoError();
+      } finally {
+        vi.stubGlobal("localStorage", working);
+      }
+    });
+
+    it("A6 at phone width the Suggestions switch is in the header and turning it off hides the ghost cards", async () => {
+      const originalMatch = window.matchMedia;
+      const originalWidth = window.innerWidth;
+      window.matchMedia = ((query: string) => ({
+        matches: query === "(max-width: 767px)",
+        media: query,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+        dispatchEvent: () => false,
+        onchange: null,
+      })) as unknown as typeof window.matchMedia;
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
+      try {
+        await start();
+        const header = document.querySelector("header")!;
+        expect(within(header).getByRole("switch", { name: "Show suggested side chats" })).toBeTruthy();
+        expect(ghostCards()).toHaveLength(3);
+        fireEvent.click(suggestionsSwitch());
+        expect(ghostCards()).toHaveLength(0);
+        expect(realBoxes()).toEqual(["center", "ta", "tb"]);
+      } finally {
+        window.matchMedia = originalMatch;
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+      }
+    });
+
+    it("A6 at phone width the tree with its ghost cards sits in the page's own scroll under the chat", async () => {
+      const undo = stubWidth(true);
+      try {
+        await start();
+        const layout = screen.getByTestId("layout");
+        // Below md no inner box scrolls: the page grows and the window scrolls down to the tree.
+        expect(hasClass(layout, "overflow-y-auto")).toBe(false);
+        expect(hasClass(layout.parentElement!, "min-h-full")).toBe(true);
+        expect(hasClass(layout.parentElement!, "h-full")).toBe(false);
+        const chat = layout.querySelector(":scope > section")!;
+        const aside = layout.querySelector(":scope > aside")!;
+        expect(chat.nextElementSibling).toBe(aside);
+        expect(ghostCards()).toHaveLength(3);
+        expect(ghostCards().every((card) => aside.contains(card))).toBe(true);
+        fireEvent.click(suggestionsSwitch());
+        expect(ghostCards()).toHaveLength(0);
+      } finally {
+        undo();
+      }
+    });
+
+    it("A7 at phone width the wheel over a long chat carries on to the page and reaches the tree", async () => {
+      const undo = stubWidth(true);
+      try {
+        await start();
+        const layout = screen.getByTestId("layout");
+        const chat = layout.querySelector(":scope > section")!;
+        // The chat takes part of the screen; the tree follows it in the page.
+        expect(hasClass(chat, "h-[70dvh]")).toBe(true);
+        expect(hasClass(chat, "h-full")).toBe(false);
+        const messageList = document.querySelector("[data-scroll-list]")!;
+        // No scrolling box around the messages: past their end the wheel scrolls the page itself.
+        const scrollers = Array.from(document.querySelectorAll("[class]")).filter(
+          (el) => hasClass(el, "overflow-y-auto") || hasClass(el, "overflow-auto"),
+        );
+        expect(scrollers.filter((el) => el !== messageList && el.contains(messageList))).toEqual([]);
+        expect(wheelPrevented(messageList)).toBe(false);
+        expect(hasClass(messageList, "overscroll-contain")).toBe(false);
+        const aside = layout.querySelector(":scope > aside")!;
+        expect(chat.compareDocumentPosition(aside) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(aside.querySelector('.react-flow__node[data-id="center"]')).not.toBeNull();
+      } finally {
+        undo();
+      }
+    });
+
+    it("A8 at phone width the wheel over the tree scrolls the page back up to the chat", async () => {
+      const undo = stubWidth(true);
+      try {
+        await start();
+        const flow = document.querySelector<HTMLElement>("aside .react-flow")!;
+        expect(flow.dataset.stacked).toBe("true");
+        const pane = flow.querySelector(".react-flow__pane") ?? flow.querySelector(".react-flow__renderer")!;
+        expect(wheelPrevented(pane)).toBe(false);
+        // Above the tree in the same page: the messages and the message box.
+        const chat = screen.getByTestId("layout").querySelector(":scope > section")!;
+        expect(chat.contains(document.querySelector("[data-scroll-list]"))).toBe(true);
+        expect(chat.contains(box())).toBe(true);
+      } finally {
+        undo();
+      }
+    });
+
+    it("A10 at desktop width chat and tree sit side by side and the tree is outside the message scroller", async () => {
+      const undo = stubWidth(false);
+      try {
+        await start();
+        const layout = screen.getByTestId("layout");
+        expect(hasClass(layout, "md:flex-row")).toBe(true);
+        expect(hasClass(layout, "md:min-h-0")).toBe(true);
+        expect(hasClass(layout.parentElement!, "md:h-full")).toBe(true);
+        const chat = layout.querySelector(":scope > section")!;
+        const aside = layout.querySelector(":scope > aside")!;
+        expect(hasClass(chat, "md:flex-1")).toBe(true);
+        expect(hasClass(chat, "md:h-auto")).toBe(true);
+        expect(hasClass(aside, "md:w-[var(--sidebar-w)]")).toBe(true);
+        expect(aside.closest("[data-scroll-list]")).toBeNull();
+        // Side by side the wheel over the tree still pans it, as before.
+        const flow = aside.querySelector<HTMLElement>(".react-flow")!;
+        expect(flow.dataset.stacked).toBeUndefined();
+        const pane = flow.querySelector(".react-flow__pane") ?? flow.querySelector(".react-flow__renderer")!;
+        expect(wheelPrevented(pane)).toBe(true);
+      } finally {
+        undo();
+      }
+    });
   });
 });

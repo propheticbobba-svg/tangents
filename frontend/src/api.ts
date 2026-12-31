@@ -189,12 +189,14 @@ export async function streamMessage(
   charts: boolean,
   effort: string | null,
   extendedThinking: boolean,
+  suggestions: boolean,
   onEvent: (event: ChatEvent) => void,
 ): Promise<void> {
   const response = await fetch(`/api/threads/${threadId}/messages`, {
     method: "POST",
     headers: jsonHeaders,
-    body: JSON.stringify({ content, model, web, docs, charts, effort, extended_thinking: extendedThinking }),
+    // suggestions: false asks the server to make no suggested side chats for this turn.
+    body: JSON.stringify({ content, model, web, docs, charts, suggestions, effort, extended_thinking: extendedThinking }),
   });
   if (!response.ok || !response.body) {
     throw new Error(await errorMessage(response));
