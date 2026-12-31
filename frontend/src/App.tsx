@@ -720,7 +720,7 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full flex-col text-ink">
+    <div className="flex min-h-full flex-col text-ink md:h-full">
       <header className="relative z-20 flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-panel px-3 py-2 md:h-16 md:flex-nowrap md:gap-2.5 md:px-5 md:py-0">
         <span className="mr-2 flex shrink-0 items-center gap-2 font-sans text-lg font-bold tracking-tight">
           <span aria-hidden="true" className="h-2.5 w-2.5 rounded-full bg-accent" />
@@ -868,7 +868,7 @@ export function App() {
           </div>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-visible">
+        <div data-testid="layout" className="flex flex-1 flex-col md:min-h-0 md:flex-row">
           <ChatPane
             jump={jump}
             scrollMemory={scrollMemory}

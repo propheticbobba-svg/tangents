@@ -1003,6 +1003,36 @@ describe("Reopening where I left off", () => {
   });
 });
 
+/** Pretends the window is phone width (below md) or desktop for matchMedia; returns the undo. */
+function stubWidth(phone: boolean): () => void {
+  const originalMatch = window.matchMedia;
+  const originalWidth = window.innerWidth;
+  window.matchMedia = ((query: string) => ({
+    matches: query === "(max-width: 767px)" ? phone : false,
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+    onchange: null,
+  })) as unknown as typeof window.matchMedia;
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: phone ? 400 : 1280 });
+  return () => {
+    window.matchMedia = originalMatch;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+  };
+}
+
+/** Sends a wheel event and says whether anything stopped the browser from scrolling with it. */
+function wheelPrevented(target: Element): boolean {
+  const event = new WheelEvent("wheel", { deltaY: 300, bubbles: true, cancelable: true });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+const hasClass = (el: Element, name: string) => el.classList.contains(name);
+
 describe("Per-branch reading place", () => {
   const KEY = "tangents-branch-state:c1";
   const ROW = 100;
@@ -1426,6 +1456,18 @@ describe("Per-branch reading place", () => {
     await start("start of Side");
     expect(list().scrollTop).toBe(maxTop());
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("A9 at phone width an earlier place in a branch comes back after visiting another branch", async () => {
+    restore.push(stubWidth(true));
+    await start();
+    expect(document.querySelector<HTMLElement>(".react-flow")!.dataset.stacked).toBe("true");
+    expect(list().scrollTop).toBe(maxTop());
+    userScroll(250);
+    await open("Side");
+    expect(list().scrollTop).toBe(maxTop());
+    await open("Trip");
+    expect(list().scrollTop).toBe(250);
   });
 });
 
@@ -2026,6 +2068,93 @@ describe("Ghost cards for suggested side chats", () => {
       } finally {
         window.matchMedia = originalMatch;
         Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+      }
+    });
+
+    it("A6 at phone width the tree with its ghost cards sits in the page's own scroll under the chat", async () => {
+      const undo = stubWidth(true);
+      try {
+        await start();
+        const layout = screen.getByTestId("layout");
+        // Below md no inner box scrolls: the page grows and the window scrolls down to the tree.
+        expect(hasClass(layout, "overflow-y-auto")).toBe(false);
+        expect(hasClass(layout.parentElement!, "min-h-full")).toBe(true);
+        expect(hasClass(layout.parentElement!, "h-full")).toBe(false);
+        const chat = layout.querySelector(":scope > section")!;
+        const aside = layout.querySelector(":scope > aside")!;
+        expect(chat.nextElementSibling).toBe(aside);
+        expect(ghostCards()).toHaveLength(3);
+        expect(ghostCards().every((card) => aside.contains(card))).toBe(true);
+        fireEvent.click(suggestionsSwitch());
+        expect(ghostCards()).toHaveLength(0);
+      } finally {
+        undo();
+      }
+    });
+
+    it("A7 at phone width the wheel over a long chat carries on to the page and reaches the tree", async () => {
+      const undo = stubWidth(true);
+      try {
+        await start();
+        const layout = screen.getByTestId("layout");
+        const chat = layout.querySelector(":scope > section")!;
+        // The chat takes part of the screen; the tree follows it in the page.
+        expect(hasClass(chat, "h-[70dvh]")).toBe(true);
+        expect(hasClass(chat, "h-full")).toBe(false);
+        const messageList = document.querySelector("[data-scroll-list]")!;
+        // No scrolling box around the messages: past their end the wheel scrolls the page itself.
+        const scrollers = Array.from(document.querySelectorAll("[class]")).filter(
+          (el) => hasClass(el, "overflow-y-auto") || hasClass(el, "overflow-auto"),
+        );
+        expect(scrollers.filter((el) => el !== messageList && el.contains(messageList))).toEqual([]);
+        expect(wheelPrevented(messageList)).toBe(false);
+        expect(hasClass(messageList, "overscroll-contain")).toBe(false);
+        const aside = layout.querySelector(":scope > aside")!;
+        expect(chat.compareDocumentPosition(aside) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+        expect(aside.querySelector('.react-flow__node[data-id="center"]')).not.toBeNull();
+      } finally {
+        undo();
+      }
+    });
+
+    it("A8 at phone width the wheel over the tree scrolls the page back up to the chat", async () => {
+      const undo = stubWidth(true);
+      try {
+        await start();
+        const flow = document.querySelector<HTMLElement>("aside .react-flow")!;
+        expect(flow.dataset.stacked).toBe("true");
+        const pane = flow.querySelector(".react-flow__pane") ?? flow.querySelector(".react-flow__renderer")!;
+        expect(wheelPrevented(pane)).toBe(false);
+        // Above the tree in the same page: the messages and the message box.
+        const chat = screen.getByTestId("layout").querySelector(":scope > section")!;
+        expect(chat.contains(document.querySelector("[data-scroll-list]"))).toBe(true);
+        expect(chat.contains(box())).toBe(true);
+      } finally {
+        undo();
+      }
+    });
+
+    it("A10 at desktop width chat and tree sit side by side and the tree is outside the message scroller", async () => {
+      const undo = stubWidth(false);
+      try {
+        await start();
+        const layout = screen.getByTestId("layout");
+        expect(hasClass(layout, "md:flex-row")).toBe(true);
+        expect(hasClass(layout, "md:min-h-0")).toBe(true);
+        expect(hasClass(layout.parentElement!, "md:h-full")).toBe(true);
+        const chat = layout.querySelector(":scope > section")!;
+        const aside = layout.querySelector(":scope > aside")!;
+        expect(hasClass(chat, "md:flex-1")).toBe(true);
+        expect(hasClass(chat, "md:h-auto")).toBe(true);
+        expect(hasClass(aside, "md:w-[var(--sidebar-w)]")).toBe(true);
+        expect(aside.closest("[data-scroll-list]")).toBeNull();
+        // Side by side the wheel over the tree still pans it, as before.
+        const flow = aside.querySelector<HTMLElement>(".react-flow")!;
+        expect(flow.dataset.stacked).toBeUndefined();
+        const pane = flow.querySelector(".react-flow__pane") ?? flow.querySelector(".react-flow__renderer")!;
+        expect(wheelPrevented(pane)).toBe(true);
+      } finally {
+        undo();
       }
     });
   });
